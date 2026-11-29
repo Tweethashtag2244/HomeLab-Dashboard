@@ -292,10 +292,22 @@ func TestRealStackCatalogAllServices(t *testing.T) {
 	}
 
 	adminPath := copyFile("stack/admin/services.yaml", "admin/services.yaml")
-	pubPath := copyFile("stack/public/services.yaml", "public/services.yaml")
-	pubSetPath := copyFile("stack/public/settings.yaml", "public/settings.yaml")
 	urlsPath := copyFile("stack/urls.json", "urls.json")
-	jsPath := copyFile("stack/public/custom.js", "public/custom.js")
+	pubPath := filepath.Join(dir, "public/services.yaml")
+	pubSetPath := filepath.Join(dir, "public/settings.yaml")
+	jsPath := filepath.Join(dir, "public/custom.js")
+	if err := os.MkdirAll(filepath.Dir(pubPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pubPath, []byte("---\n- Entertainment:\n    - Jellyfin:\n        href: http://192.168.1.100:8096\n    - Jellyseerr:\n        href: http://192.168.1.100:5055\n    - Kavita:\n        href: http://192.168.1.100:5000\n    - Komga:\n        href: http://192.168.1.100:25600\n- Utilities & Tools:\n    - Stirling PDF:\n        href: http://192.168.1.100:8080\n    - LibreSpeed:\n        href: http://192.168.1.100:8088\n    - Remote Chrome:\n        href: http://192.168.1.100:3001\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pubSetPath, []byte("layout:\n  Entertainment:\n    tab: Services\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jsPath, []byte("/*CV_APPEARANCE_START*/window.__cvPublicAppearance=null;/*CV_APPEARANCE_END*/\n/*CV_URLS_START*/window.__cvPublicUrls=null;/*CV_URLS_END*/\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	mgr, err := NewPublicCatalogManager(filepath.Join(dir, "presets.json"), adminPath, pubPath, pubSetPath, urlsPath, jsPath)
 	if err != nil {
