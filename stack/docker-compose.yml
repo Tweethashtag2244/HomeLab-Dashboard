@@ -1,0 +1,43 @@
+services:
+  homepage-public:
+    image: ghcr.io/gethomepage/homepage:latest
+    container_name: homepage-public
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:3005:3000"
+    volumes:
+      - ./public:/app/config
+    environment:
+      - TZ=Asia/Kolkata
+      - PUID=1000
+      - PGID=100
+      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005,home.homelab.example.com,localhost:3005,127.0.0.1:3005,100.64.0.100:3005
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  homepage-admin:
+    image: ghcr.io/gethomepage/homepage:latest
+    container_name: homepage-admin
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3007:3000"
+    volumes:
+      - ./admin:/app/config
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    env_file:
+      - admin.env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    group_add:
+      - "982"
+    environment:
+      - TZ=Asia/Kolkata
+      - PUID=1000
+      - PGID=982
+      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3006,admin.homelab.example.com,localhost:3006,127.0.0.1:3007,100.64.0.100:3006
+    deploy:
+      resources:
+        limits:
+          memory: 256M

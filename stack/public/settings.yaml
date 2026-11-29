@@ -1,0 +1,18 @@
+title: CasaVault
+description: Media, Reading & Utilities
+theme: light
+color: slate
+headerStyle: clean
+statusStyle: dot
+hideVersion: true
+disableUpdateCheck: true
+disableIndexing: true
+useEqualHeights: true
+target: _blank
+layout:
+  Media & Reading:
+    style: row
+    columns: 4
+  Utilities (On-Demand):
+    style: row
+    columns: 3

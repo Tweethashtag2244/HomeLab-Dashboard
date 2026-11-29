@@ -1,0 +1,28 @@
+title: CasaVault Admin
+description: Homelab Operations & Full Services
+theme: dark
+color: slate
+headerStyle: clean
+statusStyle: dot
+showStats: true
+hideVersion: true
+disableUpdateCheck: true
+disableIndexing: true
+useEqualHeights: true
+target: _blank
+layout:
+  Media & Reading:
+    style: row
+    columns: 4
+  Photos, Files & Search:
+    style: row
+    columns: 4
+  Downloads & Arr Stack:
+    style: row
+    columns: 4
+  Host, Cloud & Network:
+    style: row
+    columns: 4
+  On-Demand Utilities:
+    style: row
+    columns: 3

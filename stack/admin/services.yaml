@@ -1,0 +1,270 @@
+- Media & Reading:
+    - Jellyfin:
+        icon: jellyfin.png
+        href: http://192.168.1.100:8097
+        description: Movies, Shows & Anime (QSV)
+        server: casavault
+        container: jellyfin
+        widget:
+          type: customapi
+          url: http://host.docker.internal:3006/ctrl/internal/jellyfin
+          headers:
+            X-Internal-Token: "{{HOMEPAGE_VAR_INTERNAL_TOKEN}}"
+          mappings:
+            - field: movies
+              label: Movies
+              format: number
+            - field: series
+              label: Series
+              format: number
+            - field: episodes
+              label: Episodes
+              format: number
+            - field: streams
+              label: Streams
+              format: number
+    - Jellyseerr:
+        icon: jellyseerr.png
+        href: http://192.168.1.100:5055
+        description: Media Requests
+        server: casavault
+        container: jellyseerr
+        widget:
+          type: jellyseerr
+          url: http://192.168.1.100:5055
+          key: "{{HOMEPAGE_VAR_JELLYSEERR_KEY}}"
+    - Kavita:
+        icon: kavita.png
+        href: http://192.168.1.100:5000
+        description: Manga, Light Novels & Books
+        server: casavault
+        container: kavita
+    - Komga:
+        icon: komga.png
+        href: http://192.168.1.100:25600
+        description: Comics & Manga Server
+        server: casavault
+        container: komga
+        widget:
+          type: komga
+          url: http://192.168.1.100:25600
+          username: "{{HOMEPAGE_VAR_KOMGA_USER}}"
+          password: "{{HOMEPAGE_VAR_KOMGA_PASS}}"
+    - Komf:
+        icon: komga.png
+        href: http://192.168.1.100:8085
+        description: Manga Metadata Fetcher
+        server: casavault
+        container: komf
+
+- Photos, Files & Search:
+    - Immich:
+        icon: immich.png
+        href: http://192.168.1.100:2283
+        description: Photos & OpenVINO ML
+        server: casavault
+        container: immich_server
+        # Optional: generate an Immich API key, put it in admin.env as HOMEPAGE_VAR_IMMICH_KEY, then uncomment:
+        # widget:
+        #   type: immich
+        #   url: http://192.168.1.100:2283
+        #   key: "{{HOMEPAGE_VAR_IMMICH_KEY}}"
+        #   version: 2
+    - PhotoPrism:
+        icon: photoprism.png
+        href: http://192.168.1.100:2342
+        description: Photo Archive & AI Indexing
+        server: casavault
+        container: photoprism
+        # Optional: if your PhotoPrism UI admin password differs from compose/6, set HOMEPAGE_VAR_PHOTOPRISM_PASS in admin.env and uncomment:
+        # widget:
+        #   type: photoprism
+        #   url: http://192.168.1.100:2342
+        #   username: admin
+        #   password: "{{HOMEPAGE_VAR_PHOTOPRISM_PASS}}"
+    - SearXNG:
+        icon: searxng.png
+        href: http://192.168.1.100:9988
+        description: Private Meta-Search Engine
+        server: casavault
+        container: searxng
+    - WebDAV:
+        icon: mdi-folder-network
+        href: http://192.168.1.100:5005
+        description: File Sync & Remote Shares
+        server: casavault
+        container: webdav
+
+- Downloads & Arr Stack:
+    - qBittorrent:
+        icon: qbittorrent.png
+        href: http://192.168.1.100:8701
+        description: Torrent Client (MaxActive=3 SMR)
+        server: casavault
+        container: qbittorrent
+        widget:
+          type: qbittorrent
+          url: http://192.168.1.100:8701
+          username: "{{HOMEPAGE_VAR_QBIT_USER}}"
+          password: "{{HOMEPAGE_VAR_QBIT_PASS}}"
+          enableLeechProgress: true
+    - Gluetun VPN:
+        icon: gluetun.png
+        href: http://192.168.1.100:9000
+        description: ProtonVPN Tunnel & Port Forward
+        server: casavault
+        container: gluetun
+        widget:
+          type: customapi
+          url: http://host.docker.internal:3006/ctrl/internal/gluetun
+          headers:
+            X-Internal-Token: "{{HOMEPAGE_VAR_INTERNAL_TOKEN}}"
+          mappings:
+            - field: status
+              label: VPN
+            - field: public_ip
+              label: Exit IP
+            - field: forwarded_port
+              label: Port
+    - Sonarr:
+        icon: sonarr.png
+        href: http://192.168.1.100:8989
+        description: TV & Anime Automation
+        server: casavault
+        container: sonarr
+        widget:
+          type: sonarr
+          url: http://192.168.1.100:8989
+          key: "{{HOMEPAGE_VAR_SONARR_KEY}}"
+    - Radarr:
+        icon: radarr.png
+        href: http://192.168.1.100:7878
+        description: Movie Automation
+        server: casavault
+        container: radarr
+        widget:
+          type: radarr
+          url: http://192.168.1.100:7878
+          key: "{{HOMEPAGE_VAR_RADARR_KEY}}"
+    - Lidarr:
+        icon: lidarr.png
+        href: http://192.168.1.100:8686
+        description: Music Automation
+        server: casavault
+        container: lidarr
+        widget:
+          type: lidarr
+          url: http://192.168.1.100:8686
+          key: "{{HOMEPAGE_VAR_LIDARR_KEY}}"
+    - Prowlarr:
+        icon: prowlarr.png
+        href: http://192.168.1.100:9696
+        description: Indexer Manager (19 Indexers)
+        server: casavault
+        container: prowlarr
+        widget:
+          type: prowlarr
+          url: http://192.168.1.100:9696
+          key: "{{HOMEPAGE_VAR_PROWLARR_KEY}}"
+    - Bazarr:
+        icon: bazarr.png
+        href: http://192.168.1.100:6767
+        description: Subtitle Automation
+        server: casavault
+        container: bazarr
+        widget:
+          type: bazarr
+          url: http://192.168.1.100:6767
+          key: "{{HOMEPAGE_VAR_BAZARR_KEY}}"
+    - FlareSolverr:
+        icon: flaresolverr.png
+        href: http://192.168.1.100:8191
+        description: Anti-Bot Proxy for Prowlarr
+        server: casavault
+        container: flaresolverr
+
+- Host, Cloud & Network:
+    - OpenMediaVault:
+        icon: openmediavault.png
+        href: http://192.168.1.100:8080
+        description: OMV 8 NAS · Storage & Host Power
+        siteMonitor: http://192.168.1.100:8080
+    - CasaOS:
+        icon: casaos.png
+        href: http://192.168.1.100
+        description: CasaOS v0.4.15 Web UI
+        siteMonitor: http://192.168.1.100
+    - Portainer:
+        icon: portainer.png
+        href: http://192.168.1.100:9000
+        description: Docker Compose & Stacks
+        server: casavault
+        container: portainer
+    - Nginx Proxy Manager:
+        icon: nginx-proxy-manager.png
+        href: https://homelab.example.com
+        description: Oracle Cloud VPS (aj-gw)
+        siteMonitor: https://homelab.example.com
+    - Uptime Kuma:
+        icon: uptime-kuma.png
+        href: https://status.homelab.example.com
+        description: Oracle Cloud Status Monitor
+        siteMonitor: https://status.homelab.example.com
+    - Proxmox VE:
+        icon: proxmox.png
+        href: https://192.168.1.10:8006
+        description: Proxmox Node (192.168.1.10)
+        ping: 192.168.1.10
+    - Raspberry Pi 400:
+        icon: raspberry-pi.png
+        href: http://192.168.1.92
+        description: 192.168.1.92 · Tailscale Peer
+        ping: 192.168.1.92
+    - TP-Link Archer C6 AP:
+        icon: tp-link.png
+        href: http://192.168.1.244
+        description: Local 1 Gbps Wi-Fi AP
+        siteMonitor: http://192.168.1.244
+    - Jio Fiber Gateway:
+        icon: router.png
+        href: http://192.168.1.1
+        description: ISP WAN Gateway (CGNAT)
+        ping: 192.168.1.1
+
+- On-Demand Utilities:
+    - Stirling PDF:
+        icon: stirling-pdf.png
+        href: http://192.168.1.100:32771
+        description: PDF Toolkit (Start in bar above)
+        server: casavault
+        container: big-bear-stirling-pdf
+    - LibreSpeed:
+        icon: librespeed.png
+        href: http://192.168.1.100:32773
+        description: LAN & VPN Speed Test
+        server: casavault
+        container: speedtest-librespeed-1-speedtest-librespeed-1-1
+    - Remote Chrome:
+        icon: google-chrome.png
+        href: https://192.168.1.100:3001
+        description: Isolated Web Browser
+        server: casavault
+        container: f1-remote-chrome
+    - ConvertX:
+        icon: mdi-file-swap
+        href: http://192.168.1.100:3333
+        description: Universal File Converter
+        server: casavault
+        container: convertx
+    - IT-Tools:
+        icon: it-tools.png
+        href: http://192.168.1.100:32770
+        description: Developer Utilities
+        server: casavault
+        container: big-bear-it-tools
+    - Nextcloud:
+        icon: nextcloud.png
+        href: http://192.168.1.100:10081
+        description: Self-Hosted Cloud Drive
+        server: casavault
+        container: nextcloud

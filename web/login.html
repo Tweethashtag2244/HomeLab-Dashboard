@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en" data-cv-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CasaVault · Admin Sign In</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #05060a;
+      --card: rgba(16, 19, 32, 0.72);
+      --border: rgba(140, 120, 255, 0.22);
+      --border-hot: rgba(140, 120, 255, 0.55);
+      --text: #e8e8f2;
+      --dim: #8a8da8;
+      --violet: #8b6cff;
+      --teal: #2ee6c5;
+      --pink: #ff5ca8;
+      --input-bg: rgba(255, 255, 255, 0.04);
+      --shadow: 0 28px 64px -20px rgba(0, 0, 0, 0.85);
+    }
+    html[data-cv-theme="light"] {
+      --bg: #faf8f5;
+      --card: rgba(255, 255, 255, 0.72);
+      --border: rgba(30, 30, 60, 0.10);
+      --border-hot: rgba(110, 88, 235, 0.45);
+      --text: #1d1d24;
+      --dim: #666678;
+      --violet: #6c4cff;
+      --teal: #0ea58a;
+      --pink: #e64980;
+      --input-bg: rgba(255, 255, 255, 0.82);
+      --shadow: 0 24px 48px -20px rgba(60, 50, 120, 0.24);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Inter Tight', system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: -15%;
+      z-index: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(50vmax 40vmax at 10% 10%, rgba(139, 108, 255, 0.26), transparent 60%),
+        radial-gradient(45vmax 35vmax at 90% 20%, rgba(46, 230, 197, 0.16), transparent 60%),
+        radial-gradient(50vmax 40vmax at 60% 95%, rgba(255, 92, 168, 0.15), transparent 60%);
+      filter: blur(22px);
+    }
+    html[data-cv-theme="light"] body::before {
+      background:
+        radial-gradient(38vmax 30vmax at 15% 20%, rgba(255, 176, 150, 0.55), transparent 62%),
+        radial-gradient(36vmax 28vmax at 85% 15%, rgba(190, 172, 255, 0.50), transparent 62%),
+        radial-gradient(40vmax 30vmax at 75% 85%, rgba(150, 228, 205, 0.45), transparent 62%),
+        radial-gradient(34vmax 26vmax at 20% 90%, rgba(160, 205, 255, 0.45), transparent 62%);
+    }
+    .card {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      max-width: 400px;
+      padding: 32px 28px 26px;
+      border-radius: 22px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(22px) saturate(160%);
+      -webkit-backdrop-filter: blur(22px) saturate(160%);
+      box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 18px;
+    }
+    .brand {
+      font-family: 'JetBrains Mono', monospace;
+      font-weight: 600;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      background: linear-gradient(90deg, var(--text), var(--violet) 60%, var(--teal));
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .icon-btn {
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .icon-btn:hover { border-color: var(--border-hot); }
+    .sub {
+      color: var(--dim);
+      font-size: 13.5px;
+      margin: 0 0 22px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--dim);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    input {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--input-bg);
+      color: var(--text);
+      font-size: 15px;
+      font-family: inherit;
+      outline: none;
+      margin-bottom: 16px;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    input:focus {
+      border-color: var(--border-hot);
+      box-shadow: 0 0 0 3px rgba(139, 108, 255, 0.16);
+    }
+    .totp-wrap { display: none; }
+    .totp-wrap.show { display: block; }
+    .submit {
+      width: 100%;
+      padding: 12px 16px;
+      border: none;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--violet), #5c7cfa);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.15s, filter 0.2s;
+    }
+    .submit:hover { filter: brightness(1.08); transform: translateY(-1px); }
+    .submit:disabled { opacity: 0.6; cursor: wait; }
+    .err {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 92, 168, 0.14);
+      border: 1px solid rgba(255, 92, 168, 0.35);
+      color: #ff7ab8;
+      font-size: 13px;
+      display: none;
+    }
+    html[data-cv-theme="light"] .err { color: #c92a6a; }
+    .err.show { display: block; }
+    .footer {
+      margin-top: 20px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .footer a {
+      color: var(--teal);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .footer a:hover { text-decoration: underline; }
+    .mode-pill {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="top">
+      <div class="brand">CASAVAULT // ADMIN</div>
+      <button type="button" class="icon-btn" id="themeBtn">☀ Light</button>
+    </div>
+    <p class="sub">Sign in to access system telemetry, full homelab services, and direct controls.</p>
+    <form id="loginForm">
+      <label for="password">Admin Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus placeholder="Enter admin password" />
+
+      <div id="totpWrap" class="totp-wrap">
+        <label for="totp">YubiKey 2FA Code (6 digits)</label>
+        <input id="totp" name="totp" type="text" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" autocomplete="one-time-code" placeholder="123456" />
+      </div>
+
+      <button type="submit" class="submit" id="submitBtn">Unlock Admin Dashboard</button>
+      <div id="errBox" class="err"></div>
+    </form>
+    <div class="footer">
+      <a id="publicLink" href="#">← Public Dashboard</a>
+      <span id="routeBadge" class="mode-pill">LAN</span>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var totpEnabled = __TOTP_ENABLED__;
+      var html = document.documentElement;
+      var saved = localStorage.getItem('cv_admin_theme') || 'dark';
+      function applyTheme(t) {
+        html.setAttribute('data-cv-theme', t);
+        localStorage.setItem('cv_admin_theme', t);
+        document.getElementById('themeBtn').textContent = t === 'dark' ? '☀ Light' : '☾ Dark';
+      }
+      applyTheme(saved);
+      document.getElementById('themeBtn').addEventListener('click', function () {
+        applyTheme(html.getAttribute('data-cv-theme') === 'dark' ? 'light' : 'dark');
+      });
+
+      if (totpEnabled) {
+        document.getElementById('totpWrap').classList.add('show');
+      }
+
+      var host = window.location.hostname;
+      var isLocal = /^(192\.168\.|10\.|100\.|127\.|localhost$)/i.test(host);
+      var pub = document.getElementById('publicLink');
+      var badge = document.getElementById('routeBadge');
+      if (isLocal) {
+        pub.href = 'http://' + host + ':3005';
+        badge.textContent = 'DIRECT LAN';
+      } else {
+        pub.href = 'https://home.homelab.example.com';
+        badge.textContent = 'REMOTE HTTPS';
+      }
+
+      var form = document.getElementById('loginForm');
+      var errBox = document.getElementById('errBox');
+      var btn = document.getElementById('submitBtn');
+      form.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        errBox.classList.remove('show');
+        btn.disabled = true;
+        btn.textContent = 'Verifying…';
+        try {
+          var res = await fetch('/ctrl/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              password: document.getElementById('password').value,
+              totp: document.getElementById('totp').value
+            })
+          });
+          var data = await res.json().catch(function () { return {}; });
+          if (res.ok && data.ok) {
+            window.location.href = '/';
+            return;
+          }
+          if (data.totp_enabled) {
+            document.getElementById('totpWrap').classList.add('show');
+          }
+          errBox.textContent = data.error || ('Login failed (HTTP ' + res.status + ')');
+          errBox.classList.add('show');
+        } catch (err) {
+          errBox.textContent = 'Network error: ' + err.message;
+          errBox.classList.add('show');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Unlock Admin Dashboard';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

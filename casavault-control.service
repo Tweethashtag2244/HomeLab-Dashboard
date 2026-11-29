@@ -1,0 +1,26 @@
+[Unit]
+Description=CasaVault Control Sidecar (Auth Gate, Pull-Only Telemetry, Wallpapers & Direct Controls for Homepage)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/casavault-control
+Restart=on-failure
+RestartSec=3
+Environment=CASAVAULT_LISTEN=0.0.0.0:3006
+Environment=CASAVAULT_UPSTREAM=http://127.0.0.1:3007
+Environment=CASAVAULT_AUTH_PATH=/etc/casavault-home/auth.json
+Environment=CASAVAULT_INIT_PASS_PATH=/etc/casavault-home/initial-password.txt
+Environment=CASAVAULT_CONFIG_ENV=/etc/casavault-home/config.env
+Environment=CASAVAULT_APPEARANCE_PATH=/etc/casavault-home/appearance.json
+Environment=CASAVAULT_WALLPAPERS_DIR=/var/lib/casavault-home/wallpapers
+Environment=CASAVAULT_PUBLIC_PRESETS_PATH=/etc/casavault-home/public-presets.json
+Environment=CASAVAULT_HOMEPAGE_DIR=/srv/dev-disk-by-uuid-11111111-1111-4111-8111-111111111111/proxshare-ssd/StackData/AppData/homepage
+Environment=CASAVAULT_PUBLIC_CUSTOM_JS=/srv/dev-disk-by-uuid-11111111-1111-4111-8111-111111111111/proxshare-ssd/StackData/AppData/homepage/public/custom.js
+MemoryMax=160M
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

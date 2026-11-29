@@ -1,0 +1,24 @@
+{
+  "public_hosts": {
+    "local": "http://192.168.1.100:3005",
+    "remote": "https://home.homelab.example.com"
+  },
+  "admin_hosts": {
+    "local": "http://192.168.1.100:3006",
+    "remote": "https://admin.homelab.example.com"
+  },
+  "dual_url_services": [
+    { "name": "Jellyfin",      "public": true,  "local": "http://192.168.1.100:8097",  "remote": "https://jellyfin.homelab.example.com" },
+    { "name": "Jellyseerr",    "public": true,  "local": "http://192.168.1.100:5055",  "remote": "https://jellyseerr.homelab.example.com" },
+    { "name": "Kavita",        "public": true,  "local": "http://192.168.1.100:5000",  "remote": "https://kavita.homelab.example.com" },
+    { "name": "Komga",         "public": true,  "local": "http://192.168.1.100:25600", "remote": "https://komga.homelab.example.com" },
+    { "name": "Stirling PDF",  "public": true,  "local": "http://192.168.1.100:32771", "remote": "https://pdfutils.homelab.example.com" },
+    { "name": "LibreSpeed",    "public": true,  "local": "http://192.168.1.100:32773", "remote": "https://speedtest.homelab.example.com" },
+    { "name": "Remote Chrome", "public": true,  "local": "https://192.168.1.100:3001", "remote": "https://browser.homelab.example.com" },
+    { "name": "Immich",        "public": false, "local": "http://192.168.1.100:2283",  "remote": "https://immich.homelab.example.com" },
+    { "name": "PhotoPrism",    "public": false, "local": "http://192.168.1.100:2342",  "remote": "https://photoprism.homelab.example.com" },
+    { "name": "SearXNG",       "public": false, "local": "http://192.168.1.100:9988",  "remote": "https://searxng.homelab.example.com" },
+    { "name": "WebDAV",        "public": false, "local": "http://192.168.1.100:5005",  "remote": "https://webdav.homelab.example.com" },
+    { "name": "Proxmox VE",    "public": false, "local": "https://192.168.1.10:8006", "remote": "https://proxmox.homelab.example.com" }
+  ]
+}
