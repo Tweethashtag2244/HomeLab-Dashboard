@@ -1,0 +1,38 @@
+- Media & Reading:
+    - Jellyfin:
+        icon: jellyfin.png
+        href: http://192.168.1.100:8097
+        description: Movies, Shows & Anime Streaming
+        siteMonitor: http://192.168.1.100:8097/health
+    - Jellyseerr:
+        icon: jellyseerr.png
+        href: http://192.168.1.100:5055
+        description: Request New Movies & Shows
+        siteMonitor: http://192.168.1.100:5055/api/v1/status
+    - Kavita:
+        icon: kavita.png
+        href: http://192.168.1.100:5000
+        description: Manga, Light Novels & Books
+        siteMonitor: http://192.168.1.100:5000
+    - Komga:
+        icon: komga.png
+        href: http://192.168.1.100:25600
+        description: Comics & Manga Reader
+        siteMonitor: http://192.168.1.100:25600
+
+- Utilities (On-Demand):
+    - Stirling PDF:
+        icon: stirling-pdf.png
+        href: http://192.168.1.100:32771
+        description: Merge, Split & Convert PDFs
+        siteMonitor: http://192.168.1.100:32771
+    - LibreSpeed:
+        icon: librespeed.png
+        href: http://192.168.1.100:32773
+        description: Local & VPN Speed Test
+        siteMonitor: http://192.168.1.100:32773
+    - Remote Chrome:
+        icon: google-chrome.png
+        href: https://192.168.1.100:3001
+        description: Isolated Remote Browser
+        siteMonitor: https://192.168.1.100:3001

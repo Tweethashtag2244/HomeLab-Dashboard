@@ -1,0 +1,17 @@
+# Never track secrets, logs, binaries, or runtime caches
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+config.env
+!config.env.example
+auth.json
+initial-password.txt
+*.bak
+*.log
+logs/
+public/logs/
+admin/logs/
+dist/
+casavault-control
