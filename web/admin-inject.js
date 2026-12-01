@@ -6,7 +6,7 @@
     var link = document.createElement('link');
     link.id = 'cv-admin-css';
     link.rel = 'stylesheet';
-    link.href = '/ctrl/static/admin-inject.css?v=13';
+    link.href = '/ctrl/static/admin-inject.css?v=15';
     document.head.appendChild(link);
   }
 
@@ -741,6 +741,7 @@
         '<button type="button" class="cv-tab active" data-tab="appearance">🎨 Appearance</button>' +
         '<button type="button" class="cv-tab" data-tab="services">➕ Services</button>' +
         '<button type="button" class="cv-tab" data-tab="public">🌐 Public</button>' +
+        '<button type="button" class="cv-tab" data-tab="stacks">Stacks</button>' +
         '<button type="button" class="cv-tab" data-tab="containers">Containers</button>' +
         '<button type="button" class="cv-tab" data-tab="qbit">qBittorrent</button>' +
         '<button type="button" class="cv-tab" data-tab="seerr">Jellyseerr</button>' +
@@ -812,11 +813,7 @@
     document.getElementById('cv-tabs').addEventListener('click', function (e) {
       var btn = e.target.closest('.cv-tab');
       if (!btn) return;
-      document.querySelectorAll('.cv-tab').forEach(function (b) { b.classList.remove('active'); });
-      btn.classList.add('active');
-      currentTab = btn.getAttribute('data-tab');
-      if (currentTab !== 'appearance' && previewingPublic) applyActiveAppearance();
-      renderDrawerTab(currentTab);
+      switchDrawerTab(btn.getAttribute('data-tab'));
     });
   }
 
@@ -1363,10 +1360,27 @@
   var qbitState = { filter: 'all', search: '', sort: 'priority', expanded: '', showPrefs: false, timer: null };
   var seerrState = { filter: 'pending', editId: 0 };
   var jfTasksState = { search: '', category: 'All', timer: null };
+  var stacksState = { search: '', source: 'all', expanded: {}, jobs: {}, pollTimers: {} };
+  var containersUIState = { search: '', stack: 'ALL' };
 
   function stopDrawerPollers() {
     if (qbitState.timer) { clearInterval(qbitState.timer); qbitState.timer = null; }
     if (jfTasksState.timer) { clearInterval(jfTasksState.timer); jfTasksState.timer = null; }
+    Object.keys(stacksState.pollTimers).forEach(function (k) {
+      if (stacksState.pollTimers[k]) {
+        clearInterval(stacksState.pollTimers[k]);
+        delete stacksState.pollTimers[k];
+      }
+    });
+  }
+
+  function switchDrawerTab(tab) {
+    currentTab = tab;
+    document.querySelectorAll('.cv-tab').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+    });
+    if (tab !== 'appearance' && previewingPublic) applyActiveAppearance();
+    renderDrawerTab(tab);
   }
 
   function fmtBytes(b) {
@@ -2184,6 +2198,7 @@
     if (tab === 'appearance') return renderAppearanceTab(body);
     if (tab === 'services') return renderServicesTab(body);
     if (tab === 'public') return renderPublicTab(body);
+    if (tab === 'stacks') return renderStacksTab(body);
     if (tab === 'qbit') return renderQBitTab(body, false);
     if (tab === 'seerr') return renderSeerrTab(body);
     if (tab === 'apps') return renderAppsTab(body);
@@ -2194,23 +2209,78 @@
         var list = d.containers || [];
         window.__cvContainers = list;
         renderOnDemandBar(list);
-        body.innerHTML = '<input class="cv-input" id="cv-c-filter" placeholder="Filter 30 containers…" /><div id="cv-c-list"></div>';
-        function draw(q) {
-          var ql = (q || '').toLowerCase();
+
+        var stackCounts = Object.create(null);
+        var hasStandalone = false;
+        list.forEach(function (c) {
+          if (c.project) stackCounts[c.project] = (stackCounts[c.project] || 0) + 1;
+          else hasStandalone = true;
+        });
+        var stackNames = Object.keys(stackCounts).sort(function (a, b) {
+          return a.toLowerCase().localeCompare(b.toLowerCase());
+        });
+        if (containersUIState.stack !== 'ALL' && containersUIState.stack !== '__standalone__' && !stackCounts[containersUIState.stack]) {
+          containersUIState.stack = 'ALL';
+        }
+
+        body.innerHTML =
+          '<div class="cv-search-row">' +
+            '<input class="cv-input" id="cv-c-filter" value="' + escapeHtml(containersUIState.search) + '" placeholder="Filter ' + list.length + ' containers or stacks…" />' +
+            '<select class="cv-select" id="cv-c-stack-filter" style="max-width:170px">' +
+              '<option value="ALL">All Stacks (' + stackNames.length + ')</option>' +
+              stackNames.map(function (st) {
+                return '<option value="' + escapeHtml(st) + '"' + (containersUIState.stack === st ? ' selected' : '') + '>' + escapeHtml(st) + ' (' + stackCounts[st] + ')</option>';
+              }).join('') +
+              (hasStandalone ? '<option value="__standalone__"' + (containersUIState.stack === '__standalone__' ? ' selected' : '') + '>Standalone</option>' : '') +
+            '</select>' +
+          '</div>' +
+          '<div id="cv-c-list"></div>';
+
+        function draw() {
+          var ql = (containersUIState.search || '').toLowerCase().trim();
+          var sf = containersUIState.stack || 'ALL';
           var filtered = list.filter(function (c) {
-            return !ql || c.name.toLowerCase().includes(ql) || c.label.toLowerCase().includes(ql) || c.state.toLowerCase().includes(ql);
+            if (sf === '__standalone__' && c.project) return false;
+            if (sf !== 'ALL' && sf !== '__standalone__' && c.project !== sf) return false;
+            if (!ql) return true;
+            return (c.name || '').toLowerCase().includes(ql) ||
+              (c.label || '').toLowerCase().includes(ql) ||
+              (c.state || '').toLowerCase().includes(ql) ||
+              (c.project || '').toLowerCase().includes(ql) ||
+              (c.service || '').toLowerCase().includes(ql) ||
+              (c.stack_source || '').toLowerCase().includes(ql) ||
+              (c.image || '').toLowerCase().includes(ql);
           });
-          document.getElementById('cv-c-list').innerHTML = filtered.map(function (c) {
+          var listEl = document.getElementById('cv-c-list');
+          if (!filtered.length) {
+            listEl.innerHTML = '<div class="cv-row-sub" style="padding:8px 0">No matching containers.</div>';
+            return;
+          }
+          listEl.innerHTML = filtered.map(function (c) {
             var up = c.state === 'running';
+            var stackBadges = '';
+            if (c.project) {
+              var srcLbl = c.stack_source ? (' · ' + String(c.stack_source).toUpperCase()) : '';
+              var svcTxt = (c.service && c.service !== c.name) ? (' <span class="cv-tag" title="Compose service name">svc: ' + escapeHtml(c.service) + '</span>') : '';
+              stackBadges = '<div class="cv-card-badges">' +
+                '<button type="button" class="cv-tag cv-tag-stack" data-open-stack="' + escapeHtml(c.project) + '" title="Open stack ' + escapeHtml(c.project) + ' in Stacks tab">📦 ' + escapeHtml(c.project) + escapeHtml(srcLbl) + '</button>' +
+                svcTxt +
+              '</div>';
+            } else {
+              stackBadges = '<div class="cv-card-badges"><span class="cv-tag">Standalone</span></div>';
+            }
             return '<div class="cv-list-row"><div class="cv-row-meta"><div class="cv-row-title"><span class="cv-dot ' + (up ? 'up' : '') + '" style="margin-right:6px"></span>' + escapeHtml(c.label) + (c.protected ? ' <span class="cv-tag cv-tag-warn">CORE</span>' : '') + '</div>' +
-              '<div class="cv-row-sub">' + escapeHtml(c.name) + ' · ' + escapeHtml(c.status) + '</div></div><div class="cv-row-btns">' +
+              '<div class="cv-row-sub">' + escapeHtml(c.name) + ' · ' + escapeHtml(c.status) + '</div>' +
+              stackBadges +
+              '</div><div class="cv-row-btns">' +
               (up
                 ? '<button class="cv-btn cv-btn-sm" data-ca="restart" data-cn="' + escapeHtml(c.name) + '" data-prot="' + c.protected + '">Restart</button>' +
                   '<button class="cv-btn cv-btn-sm cv-btn-danger" data-ca="stop" data-cn="' + escapeHtml(c.name) + '" data-prot="' + c.protected + '">Stop</button>'
                 : '<button class="cv-btn cv-btn-sm cv-btn-primary" data-ca="start" data-cn="' + escapeHtml(c.name) + '" data-prot="false">Start</button>') +
               '</div></div>';
           }).join('');
-          document.getElementById('cv-c-list').querySelectorAll('button[data-ca]').forEach(function (b) {
+
+          listEl.querySelectorAll('button[data-ca]').forEach(function (b) {
             b.addEventListener('click', async function () {
               var cn = b.getAttribute('data-cn'), ca = b.getAttribute('data-ca'), prot = b.getAttribute('data-prot') === 'true';
               if (prot && !confirm('Confirm ' + ca.toUpperCase() + ' on core container "' + cn + '"?')) return;
@@ -2219,9 +2289,19 @@
               catch (err) { toast(err.message, true); b.disabled = false; }
             });
           });
+          listEl.querySelectorAll('button[data-open-stack]').forEach(function (b) {
+            b.addEventListener('click', function () {
+              var stName = b.getAttribute('data-open-stack');
+              stacksState.expanded[stName] = true;
+              stacksState.source = 'all';
+              stacksState.search = '';
+              switchDrawerTab('stacks');
+            });
+          });
         }
-        draw('');
-        document.getElementById('cv-c-filter').addEventListener('input', function (e) { draw(e.target.value); });
+        draw();
+        document.getElementById('cv-c-filter').addEventListener('input', function (e) { containersUIState.search = e.target.value; draw(); });
+        document.getElementById('cv-c-stack-filter').addEventListener('change', function (e) { containersUIState.stack = e.target.value; draw(); });
       } catch (err) { body.innerHTML = '<div style="color:var(--cv-red)">' + escapeHtml(err.message) + '</div>'; }
       return;
     }
@@ -2495,6 +2575,8 @@
 
   function closePresetModal() {
     var bd = document.getElementById('cv-preset-modal-backdrop');
+    var modal = document.getElementById('cv-preset-modal');
+    if (modal) modal.classList.remove('cv-modal-wide');
     if (bd) bd.classList.remove('open');
   }
 
@@ -3342,6 +3424,415 @@
         }
       });
     }
+  }
+
+  // ===== 9D. DOCKER COMPOSE STACKS MANAGER & CONFIG EDITOR =====
+  function startStackJobPoll(stackName, jobId, onUpdate) {
+    if (stacksState.pollTimers[stackName]) {
+      clearInterval(stacksState.pollTimers[stackName]);
+      delete stacksState.pollTimers[stackName];
+    }
+    var ticks = 0;
+    stacksState.pollTimers[stackName] = setInterval(async function () {
+      ticks++;
+      if (ticks > 600) {
+        clearInterval(stacksState.pollTimers[stackName]);
+        delete stacksState.pollTimers[stackName];
+        return;
+      }
+      var dr = document.getElementById('cv-drawer');
+      if ((!dr || !dr.classList.contains('open')) && !document.getElementById('cv-preset-modal-backdrop').classList.contains('open')) {
+        clearInterval(stacksState.pollTimers[stackName]);
+        delete stacksState.pollTimers[stackName];
+        return;
+      }
+      if (document.visibilityState !== 'visible') return;
+      try {
+        var r = await apiGet('/ctrl/api/stacks/jobs/' + encodeURIComponent(jobId));
+        if (r && r.job) {
+          stacksState.jobs[stackName] = r.job;
+          if (onUpdate) onUpdate(r.job);
+          if (r.job.status !== 'running') {
+            clearInterval(stacksState.pollTimers[stackName]);
+            delete stacksState.pollTimers[stackName];
+            if (window.__cvClearDockerCache) window.__cvClearDockerCache();
+            pullOnDemand();
+            if (r.job.status === 'done') toast('Stack ' + stackName + ': ' + r.job.action + ' complete');
+            else toast(r.job.error || ('Stack ' + stackName + ' failed'), true);
+            if (currentTab === 'stacks' && dr && dr.classList.contains('open')) {
+              var body = document.getElementById('cv-drawer-body');
+              if (body) renderStacksTab(body);
+            }
+          }
+        }
+      } catch (_) {}
+    }, 1000);
+  }
+
+  async function renderStacksTab(body) {
+    try {
+      var data = await apiGet('/ctrl/api/stacks');
+      var stacks = (data && data.stacks) || [];
+      var totalRunning = 0, totalCnts = 0;
+      stacks.forEach(function (st) {
+        totalRunning += st.running_count || 0;
+        totalCnts += st.total_count || 0;
+        if (st.active_job_id && (!stacksState.jobs[st.name] || stacksState.jobs[st.name].id !== st.active_job_id)) {
+          stacksState.jobs[st.name] = {
+            id: st.active_job_id,
+            stack: st.name,
+            action: st.active_job_action || 'running',
+            status: 'running',
+            output: 'Running stack operation…\n'
+          };
+        }
+      });
+
+      var counts = {
+        all: stacks.length,
+        multi: stacks.filter(function (s) { return s.total_count > 1; }).length,
+        portainer: stacks.filter(function (s) { return s.source === 'portainer'; }).length,
+        casaos: stacks.filter(function (s) { return s.source === 'casaos'; }).length,
+        compose: stacks.filter(function (s) { return s.source === 'compose'; }).length
+      };
+
+      body.innerHTML =
+        '<div class="cv-slot-banner">' +
+          '<div><strong>' + stacks.length + ' Compose Stack' + (stacks.length === 1 ? '' : 's') + '</strong>' +
+          '<div style="font-size:11px;color:var(--cv-dim);margin-top:2px">' + totalRunning + ' / ' + totalCnts + ' stack containers running · manage lifecycle &amp; compose YAML</div></div>' +
+          '<button type="button" class="cv-btn cv-btn-sm" id="cv-st-ref">↻ Refresh</button>' +
+        '</div>' +
+        '<div class="cv-pill-bar" id="cv-st-pills">' +
+          [['all', 'All (' + counts.all + ')'], ['multi', 'Multi-Container (' + counts.multi + ')'], ['portainer', 'Portainer (' + counts.portainer + ')'], ['casaos', 'CasaOS (' + counts.casaos + ')'], ['compose', 'Compose (' + counts.compose + ')']].map(function (p) {
+            return '<button type="button" class="cv-pill ' + (stacksState.source === p[0] ? 'active' : '') + '" data-st-src="' + p[0] + '">' + p[1] + '</button>';
+          }).join('') +
+        '</div>' +
+        '<input class="cv-input" id="cv-st-search" value="' + escapeHtml(stacksState.search) + '" placeholder="Filter stacks, containers, or compose path…" />' +
+        '<div id="cv-st-list"></div>';
+
+      document.getElementById('cv-st-ref').addEventListener('click', function () { renderStacksTab(body); });
+      body.querySelectorAll('[data-st-src]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          stacksState.source = b.getAttribute('data-st-src');
+          body.querySelectorAll('[data-st-src]').forEach(function (x) {
+            x.classList.toggle('active', x.getAttribute('data-st-src') === stacksState.source);
+          });
+          drawList();
+        });
+      });
+      document.getElementById('cv-st-search').addEventListener('input', function (e) {
+        stacksState.search = e.target.value;
+        drawList();
+      });
+
+      function drawList() {
+        var listEl = document.getElementById('cv-st-list');
+        if (!listEl) return;
+        var q = (stacksState.search || '').toLowerCase().trim();
+        var filtered = stacks.filter(function (st) {
+          if (stacksState.source === 'multi' && st.total_count <= 1) return false;
+          if (stacksState.source !== 'all' && stacksState.source !== 'multi' && st.source !== stacksState.source) return false;
+          if (!q) return true;
+          if ((st.name || '').toLowerCase().includes(q) || (st.config_file || '').toLowerCase().includes(q) || (st.source || '').toLowerCase().includes(q)) return true;
+          return (st.containers || []).some(function (c) {
+            return (c.name || '').toLowerCase().includes(q) || (c.label || '').toLowerCase().includes(q) || (c.service || '').toLowerCase().includes(q);
+          });
+        });
+
+        if (!filtered.length) {
+          listEl.innerHTML = '<div class="cv-row-sub" style="padding:8px 0">No matching compose stacks.</div>';
+          return;
+        }
+
+        listEl.innerHTML = filtered.map(function (st) {
+          var expanded = !!stacksState.expanded[st.name];
+          var job = stacksState.jobs[st.name];
+          var busy = (job && job.status === 'running') || !!st.active_job_id;
+          var dotCls = st.status === 'running' ? 'up' : '';
+          var statusTagCls = st.status === 'running' ? 'cv-tag-ok' : (st.status === 'partial' ? 'cv-tag-warn' : '');
+          var statusLbl = st.running_count + '/' + st.total_count + (st.status === 'stopped' ? ' STOPPED' : ' UP');
+          var envTags = (st.env_files || []).map(function (ef) { return '<span class="cv-tag">' + escapeHtml(ef) + '</span>'; }).join('');
+
+          return '<div class="cv-card-block" data-st-card="' + escapeHtml(st.name) + '">' +
+            '<div class="cv-card-top">' +
+              '<div class="cv-row-meta">' +
+                '<div class="cv-card-title"><span class="cv-dot ' + dotCls + '" style="margin-right:6px"></span>' + escapeHtml(st.name) +
+                  (st.protected ? ' <span class="cv-tag cv-tag-warn">CORE</span>' : '') +
+                '</div>' +
+                '<div class="cv-card-badges">' +
+                  '<span class="cv-tag ' + statusTagCls + '">' + escapeHtml(statusLbl) + '</span>' +
+                  '<span class="cv-tag">' + escapeHtml(String(st.source || 'compose').toUpperCase()) + '</span>' +
+                  envTags +
+                  (busy ? '<span class="cv-tag cv-tag-sleep">RUNNING ' + escapeHtml(String((job && job.action) || st.active_job_action || '').toUpperCase()) + '…</span>' : '') +
+                '</div>' +
+                '<div class="cv-row-sub" style="margin-top:4px" title="' + escapeHtml(st.config_file || st.working_dir || '') + '">' +
+                  escapeHtml(st.config_file || st.working_dir || 'Compose file not found') +
+                '</div>' +
+              '</div>' +
+              '<button type="button" class="cv-btn cv-btn-sm" data-st-exp="' + escapeHtml(st.name) + '">' + (expanded ? '▴ Hide' : '▾ ' + st.total_count) + '</button>' +
+            '</div>' +
+            '<div class="cv-btn-row" style="margin-top:8px">' +
+              (st.running_count < st.total_count
+                ? '<button type="button" class="cv-btn cv-btn-sm cv-btn-primary" data-st-act="start" data-st-name="' + escapeHtml(st.name) + '" data-st-prot="' + st.protected + '"' + (busy || !st.config_exists ? ' disabled' : '') + '>▶ Start</button>'
+                : '') +
+              '<button type="button" class="cv-btn cv-btn-sm" data-st-act="restart" data-st-name="' + escapeHtml(st.name) + '" data-st-prot="' + st.protected + '"' + (busy || !st.config_exists ? ' disabled' : '') + '>↻ Restart</button>' +
+              (st.running_count > 0
+                ? '<button type="button" class="cv-btn cv-btn-sm cv-btn-danger" data-st-act="stop" data-st-name="' + escapeHtml(st.name) + '" data-st-prot="' + st.protected + '"' + (busy || !st.config_exists ? ' disabled' : '') + '>⏹ Stop</button>'
+                : '') +
+              '<button type="button" class="cv-btn cv-btn-sm" data-st-act="pull-restart" data-st-name="' + escapeHtml(st.name) + '" data-st-prot="' + st.protected + '"' + (busy || !st.config_exists ? ' disabled' : '') + '>⬇ Pull &amp; Restart</button>' +
+              (st.editable
+                ? '<button type="button" class="cv-btn cv-btn-sm" data-st-edit="' + escapeHtml(st.name) + '"' + (busy ? ' disabled' : '') + '>📝 Edit YAML</button>'
+                : '') +
+            '</div>' +
+            (job ? '<div class="cv-log-box" data-st-log="' + escapeHtml(st.name) + '">' + escapeHtml(job.output || '') + '</div>' : '') +
+            (expanded ? (
+              '<div class="cv-expand-pane"><div class="cv-stack-cnt-list">' +
+              (st.containers || []).map(function (c) {
+                var up = c.state === 'running';
+                return '<div class="cv-stack-cnt-row">' +
+                  '<div class="cv-row-meta">' +
+                    '<div class="cv-row-title" style="font-size:12px"><span class="cv-dot ' + (up ? 'up' : '') + '" style="margin-right:6px"></span>' + escapeHtml(c.label) +
+                      (c.service && c.service !== c.name ? ' <span class="cv-tag">' + escapeHtml(c.service) + '</span>' : '') +
+                      (c.protected ? ' <span class="cv-tag cv-tag-warn">CORE</span>' : '') +
+                    '</div>' +
+                    '<div class="cv-row-sub">' + escapeHtml(c.name) + ' · ' + escapeHtml(c.status) + '</div>' +
+                  '</div>' +
+                  '<div class="cv-row-btns">' +
+                    (up
+                      ? '<button type="button" class="cv-btn cv-btn-sm" data-st-ca="restart" data-st-cn="' + escapeHtml(c.name) + '" data-st-cprot="' + c.protected + '">Restart</button>' +
+                        '<button type="button" class="cv-btn cv-btn-sm cv-btn-danger" data-st-ca="stop" data-st-cn="' + escapeHtml(c.name) + '" data-st-cprot="' + c.protected + '">Stop</button>'
+                      : '<button type="button" class="cv-btn cv-btn-sm cv-btn-primary" data-st-ca="start" data-st-cn="' + escapeHtml(c.name) + '" data-st-cprot="false">Start</button>') +
+                  '</div>' +
+                '</div>';
+              }).join('') +
+              '</div></div>'
+            ) : '') +
+          '</div>';
+        }).join('');
+
+        // Resume active polls for any running jobs
+        filtered.forEach(function (st) {
+          var job = stacksState.jobs[st.name];
+          if (job && job.status === 'running' && !stacksState.pollTimers[st.name]) {
+            startStackJobPoll(st.name, job.id, function (updatedJob) {
+              var logEl = listEl.querySelector('[data-st-log="' + CSS.escape(st.name) + '"]');
+              if (logEl) {
+                logEl.textContent = updatedJob.output || '';
+                logEl.scrollTop = logEl.scrollHeight;
+              }
+            });
+          }
+        });
+
+        listEl.querySelectorAll('[data-st-exp]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var nm = b.getAttribute('data-st-exp');
+            stacksState.expanded[nm] = !stacksState.expanded[nm];
+            drawList();
+          });
+        });
+        listEl.querySelectorAll('[data-st-edit]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            openStackConfigModal(b.getAttribute('data-st-edit'));
+          });
+        });
+        listEl.querySelectorAll('[data-st-act]').forEach(function (b) {
+          b.addEventListener('click', async function () {
+            var nm = b.getAttribute('data-st-name');
+            var act = b.getAttribute('data-st-act');
+            var prot = b.getAttribute('data-st-prot') === 'true';
+            if (act === 'pull-restart') {
+              if (!confirm('Pull latest image(s) and restart stack "' + nm + '"?' + (prot ? '\n\nWARNING: This is a CORE stack (e.g. VPN, Homepage Auth, or Database).' : ''))) return;
+            } else if (prot && (act === 'stop' || act === 'restart')) {
+              if (!confirm('Confirm ' + act.toUpperCase() + ' on CORE stack "' + nm + '"?')) return;
+            }
+            b.disabled = true;
+            try {
+              var res = await apiPost('/ctrl/api/stacks/' + encodeURIComponent(nm) + '/' + encodeURIComponent(act), {});
+              if (res && res.job) {
+                stacksState.jobs[nm] = res.job;
+                drawList();
+                startStackJobPoll(nm, res.job.id, function (updatedJob) {
+                  var logEl = document.querySelector('#cv-st-list [data-st-log="' + CSS.escape(nm) + '"]');
+                  if (logEl) {
+                    logEl.textContent = updatedJob.output || '';
+                    logEl.scrollTop = logEl.scrollHeight;
+                  }
+                });
+              }
+              toast(res.message || ('Started ' + act + ' on ' + nm));
+            } catch (err) {
+              toast(err.message, true);
+              b.disabled = false;
+            }
+          });
+        });
+        listEl.querySelectorAll('[data-st-ca]').forEach(function (b) {
+          b.addEventListener('click', async function () {
+            var cn = b.getAttribute('data-st-cn'), ca = b.getAttribute('data-st-ca'), prot = b.getAttribute('data-st-cprot') === 'true';
+            if (prot && !confirm('Confirm ' + ca.toUpperCase() + ' on core container "' + cn + '"?')) return;
+            b.disabled = true;
+            try {
+              var r = await apiPost('/ctrl/api/containers/' + encodeURIComponent(cn) + '/' + ca, {});
+              if (window.__cvClearDockerCache) window.__cvClearDockerCache();
+              toast(r.message);
+              renderStacksTab(body);
+            } catch (err) {
+              toast(err.message, true);
+              b.disabled = false;
+            }
+          });
+        });
+      }
+
+      drawList();
+    } catch (err) {
+      body.innerHTML = '<div style="color:var(--cv-red)">' + escapeHtml(err.message) + '</div>';
+    }
+  }
+
+  async function openStackConfigModal(stackName) {
+    var bd = document.getElementById('cv-preset-modal-backdrop');
+    var modal = document.getElementById('cv-preset-modal');
+    if (!bd || !modal) return;
+
+    modal.classList.add('cv-modal-wide');
+    modal.innerHTML =
+      '<div class="cv-modal-head"><div class="cv-modal-title">STACK CONFIG // ' + escapeHtml(stackName) + '</div>' +
+      '<button type="button" class="cv-btn cv-btn-sm" id="cv-sc-close">✕</button></div>' +
+      '<div class="cv-modal-body"><div style="color:var(--cv-dim)">Loading compose YAML…</div></div>';
+    bd.classList.add('open');
+    document.getElementById('cv-sc-close').addEventListener('click', closePresetModal);
+
+    var cfg;
+    try {
+      cfg = await apiGet('/ctrl/api/stacks/' + encodeURIComponent(stackName) + '/config');
+    } catch (err) {
+      modal.querySelector('.cv-modal-body').innerHTML = '<div style="color:var(--cv-red)">' + escapeHtml(err.message) + '</div>';
+      return;
+    }
+
+    var origContent = cfg.content || '';
+    var envNote = (cfg.env_files && cfg.env_files.length)
+      ? (' · Env files present (not exposed): ' + cfg.env_files.join(', '))
+      : '';
+
+    modal.innerHTML =
+      '<div class="cv-modal-head">' +
+        '<div class="cv-modal-title">' +
+          '<span>COMPOSE YAML // ' + escapeHtml(cfg.name) + '</span>' +
+          '<span class="cv-tag">' + escapeHtml(String(cfg.source || 'compose').toUpperCase()) + '</span>' +
+          (cfg.protected ? '<span class="cv-tag cv-tag-warn">CORE STACK</span>' : '') +
+        '</div>' +
+        '<button type="button" class="cv-btn cv-btn-sm" id="cv-sc-close2">✕</button>' +
+      '</div>' +
+      '<div class="cv-modal-body">' +
+        '<div class="cv-safe-banner">📄 <strong>' + escapeHtml(cfg.config_file) + '</strong>' + escapeHtml(envNote) + '<br />Every save validates via <code>docker compose config --quiet</code> and writes a timestamped backup before applying.</div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-family:var(--cv-mono);font-size:11px;color:var(--cv-dim)">' +
+          '<span id="cv-sc-meta">' + origContent.split('\n').length + ' lines</span>' +
+          '<span id="cv-sc-dirty"></span>' +
+        '</div>' +
+        '<textarea class="cv-yaml-editor" id="cv-sc-ta" spellcheck="false"></textarea>' +
+        '<div id="cv-sc-status"></div>' +
+      '</div>' +
+      '<div class="cv-modal-foot">' +
+        '<div style="display:flex;gap:7px;flex-wrap:wrap">' +
+          '<button type="button" class="cv-btn cv-btn-sm" id="cv-sc-val">✓ Validate YAML</button>' +
+          '<button type="button" class="cv-btn cv-btn-sm" id="cv-sc-rev">↺ Revert</button>' +
+        '</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-left:auto">' +
+          '<button type="button" class="cv-btn" id="cv-sc-cancel">Cancel</button>' +
+          '<button type="button" class="cv-btn" id="cv-sc-save">💾 Save Only</button>' +
+          '<button type="button" class="cv-btn cv-btn-primary" id="cv-sc-deploy">🚀 Save &amp; Deploy</button>' +
+        '</div>' +
+      '</div>';
+
+    var ta = document.getElementById('cv-sc-ta');
+    var dirtyEl = document.getElementById('cv-sc-dirty');
+    var metaEl = document.getElementById('cv-sc-meta');
+    var statusEl = document.getElementById('cv-sc-status');
+    ta.value = origContent;
+
+    function syncEditorMeta() {
+      metaEl.textContent = ta.value.split('\n').length + ' lines · ' + ta.value.length + ' chars';
+      dirtyEl.textContent = (ta.value !== origContent) ? '● Unsaved changes' : '';
+      dirtyEl.style.color = (ta.value !== origContent) ? 'var(--cv-amber)' : 'var(--cv-dim)';
+    }
+    syncEditorMeta();
+
+    ta.addEventListener('input', syncEditorMeta);
+    ta.addEventListener('keydown', function (e) {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        var s = ta.selectionStart, end = ta.selectionEnd;
+        ta.value = ta.value.substring(0, s) + '  ' + ta.value.substring(end);
+        ta.selectionStart = ta.selectionEnd = s + 2;
+        syncEditorMeta();
+      }
+    });
+
+    document.getElementById('cv-sc-close2').addEventListener('click', closePresetModal);
+    document.getElementById('cv-sc-cancel').addEventListener('click', closePresetModal);
+    document.getElementById('cv-sc-rev').addEventListener('click', function () {
+      ta.value = origContent;
+      statusEl.innerHTML = '';
+      syncEditorMeta();
+    });
+
+    async function submitConfig(mode) {
+      if (mode === 'deploy' && cfg.protected && !confirm('Save changes and redeploy CORE stack "' + cfg.name + '"?')) return;
+      var btns = [document.getElementById('cv-sc-val'), document.getElementById('cv-sc-save'), document.getElementById('cv-sc-deploy')];
+      btns.forEach(function (x) { if (x) x.disabled = true; });
+      statusEl.innerHTML = '<div class="cv-log-box">Validating YAML with docker compose config…</div>';
+      try {
+        var r = await apiPost('/ctrl/api/stacks/' + encodeURIComponent(cfg.name) + '/config', {
+          content: ta.value,
+          validate_only: mode === 'validate',
+          deploy: mode === 'deploy'
+        });
+        if (mode === 'validate') {
+          statusEl.innerHTML = '<div class="cv-safe-banner" style="margin-top:8px">' + escapeHtml(r.message || 'Valid Compose YAML') + '</div>';
+          btns.forEach(function (x) { if (x) x.disabled = false; });
+          return;
+        }
+        origContent = ta.value;
+        syncEditorMeta();
+        toast(r.message || 'Saved compose YAML');
+        if (mode === 'save') {
+          statusEl.innerHTML = '<div class="cv-safe-banner" style="margin-top:8px">' + escapeHtml(r.message) + '</div>';
+          btns.forEach(function (x) { if (x) x.disabled = false; });
+          return;
+        }
+        if (r.job) {
+          stacksState.jobs[cfg.name] = r.job;
+          statusEl.innerHTML = '<div class="cv-log-box" id="cv-sc-job-log">' + escapeHtml(r.job.output || '') + '</div>';
+          startStackJobPoll(cfg.name, r.job.id, function (updatedJob) {
+            var jl = document.getElementById('cv-sc-job-log');
+            if (jl) {
+              jl.textContent = updatedJob.output || '';
+              jl.scrollTop = jl.scrollHeight;
+            }
+            if (updatedJob.status !== 'running') {
+              btns.forEach(function (x) { if (x) x.disabled = false; });
+            }
+          });
+          if (currentTab === 'stacks') {
+            var drBody = document.getElementById('cv-drawer-body');
+            if (drBody) renderStacksTab(drBody);
+          }
+        } else {
+          btns.forEach(function (x) { if (x) x.disabled = false; });
+        }
+      } catch (err) {
+        statusEl.innerHTML = '<div class="cv-warn-banner" style="margin-top:8px;border-color:var(--cv-red)">' + escapeHtml(err.message) + '</div>';
+        toast(err.message, true);
+        btns.forEach(function (x) { if (x) x.disabled = false; });
+      }
+    }
+
+    document.getElementById('cv-sc-val').addEventListener('click', function () { submitConfig('validate'); });
+    document.getElementById('cv-sc-save').addEventListener('click', function () { submitConfig('save'); });
+    document.getElementById('cv-sc-deploy').addEventListener('click', function () { submitConfig('deploy'); });
   }
 
   // ===== 10. BOOT =====

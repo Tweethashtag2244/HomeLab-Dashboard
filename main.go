@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -152,6 +153,18 @@ func main() {
 		http.Error(w, "Admin Homepage backend (127.0.0.1:3007) temporarily unavailable", http.StatusBadGateway)
 	}
 
+	dockerCache := newDockerProxyCache(target, proxyTransport)
+	portainerDataDir := envOr("CASAVAULT_PORTAINER_DATA_DIR", "/DATA/AppData/portainer")
+	stackMgr := NewStackManager(dockerClient, "/var/lib/casavault-home/backups", portainerDataDir, func(stackName string, cnts []StackContainer) {
+		dockerCache.Invalidate()
+		for _, c := range cnts {
+			if c.Name == "gluetun" {
+				telemetry.InvalidateVPN()
+				break
+			}
+		}
+	})
+
 	staticSub, err := fs.Sub(webFS, "web")
 	if err != nil {
 		log.Fatalf("embed sub: %v", err)
@@ -160,7 +173,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("build embedded assets: %v", err)
 	}
-	dockerCache := newDockerProxyCache(target, proxyTransport)
 	loginHTML, err := webFS.ReadFile("web/login.html")
 	if err != nil {
 		log.Fatalf("embed login.html: %v", err)
@@ -698,6 +710,115 @@ func main() {
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "message": fmt.Sprintf("Container %s: %s complete", name, action)})
 	}, true))
+
+	// Docker Compose Stacks discovery, whole-stack actions & Compose YAML config editor
+	mux.HandleFunc("/ctrl/api/stacks", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		stacks, err := stackMgr.ListStacks(r.Context())
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSONR(w, r, 200, map[string]any{"stacks": stacks})
+	}, false))
+
+	mux.HandleFunc("/ctrl/api/stacks/", func(w http.ResponseWriter, r *http.Request) {
+		if !authMgr.IsAuthenticated(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		rest := strings.TrimPrefix(r.URL.Path, "/ctrl/api/stacks/")
+		parts := strings.Split(rest, "/")
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			writeJSON(w, 400, map[string]string{"error": "invalid /ctrl/api/stacks route"})
+			return
+		}
+
+		// Poll stack job status: GET /ctrl/api/stacks/jobs/{id}
+		if parts[0] == "jobs" {
+			if r.Method != http.MethodGet {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			job, ok := stackMgr.GetJob(parts[1])
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "stack job not found"})
+				return
+			}
+			writeJSONR(w, r, 200, map[string]any{"job": job})
+			return
+		}
+
+		stackName, sub := parts[0], parts[1]
+
+		// Read/save compose config: GET/POST /ctrl/api/stacks/{name}/config
+		if sub == "config" {
+			switch r.Method {
+			case http.MethodGet:
+				cfg, err := stackMgr.GetConfig(r.Context(), stackName)
+				if err != nil {
+					writeJSON(w, 400, map[string]string{"error": err.Error()})
+					return
+				}
+				writeJSONR(w, r, 200, cfg)
+			case http.MethodPost:
+				if !CheckCSRF(r) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "CSRF check failed"})
+					return
+				}
+				var req struct {
+					Content      string `json:"content"`
+					ValidateOnly bool   `json:"validate_only"`
+					Deploy       bool   `json:"deploy"`
+				}
+				if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxComposeFileBytes+4096)).Decode(&req); err != nil {
+					writeJSON(w, 400, map[string]string{"error": "invalid compose save JSON"})
+					return
+				}
+				res, err := stackMgr.SaveConfig(r.Context(), stackName, req.Content, req.ValidateOnly, req.Deploy)
+				if err != nil {
+					code := 400
+					if errors.Is(err, ErrStackBusy) {
+						code = http.StatusConflict
+					}
+					writeJSON(w, code, map[string]string{"error": err.Error()})
+					return
+				}
+				writeJSONR(w, r, 200, res)
+			default:
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			}
+			return
+		}
+
+		// Stack lifecycle action: POST /ctrl/api/stacks/{name}/{start|stop|restart|pull-restart|redeploy}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !CheckCSRF(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "CSRF check failed"})
+			return
+		}
+		job, err := stackMgr.StartAction(r.Context(), stackName, sub)
+		if err != nil {
+			code := 400
+			if errors.Is(err, ErrStackBusy) {
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSONR(w, r, 202, map[string]any{
+			"ok":      true,
+			"job":     job,
+			"message": fmt.Sprintf("Started %s on stack %s", sub, job.Stack),
+		})
+	})
 
 	// qBittorrent (Deep Granular & Queue Priority Controls)
 	mux.HandleFunc("/ctrl/api/qbit/summary", requireAuth(func(w http.ResponseWriter, r *http.Request) {

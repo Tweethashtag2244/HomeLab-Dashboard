@@ -20,9 +20,9 @@ Environment=CASAVAULT_HOMEPAGE_DIR=/srv/dev-disk-by-uuid-11111111-1111-4111-8111
 Environment=CASAVAULT_PUBLIC_CUSTOM_JS=/srv/dev-disk-by-uuid-11111111-1111-4111-8111-111111111111/proxshare-ssd/StackData/AppData/homepage/public/custom.js
 Environment=GOMEMLIMIT=32MiB
 Environment=GOGC=75
-MemoryMax=96M
+MemoryMax=256M
 NoNewPrivileges=true
-ProtectHome=true
+ProtectHome=false
 
 [Install]
 WantedBy=multi-user.target
