@@ -482,6 +482,17 @@ func (am *AuthManager) ClearFailures(ip string) {
 	delete(am.attempts, ip)
 }
 
+func stripDefaultPort(host string) string {
+	host = strings.TrimSpace(host)
+	if strings.HasSuffix(host, ":443") {
+		return strings.TrimSuffix(host, ":443")
+	}
+	if strings.HasSuffix(host, ":80") {
+		return strings.TrimSuffix(host, ":80")
+	}
+	return host
+}
+
 // CheckCSRF enforces custom header + same-host Origin validation on state-changing requests.
 func CheckCSRF(r *http.Request) bool {
 	if r.Header.Get("X-CasaVault-CSRF") != "1" {
@@ -497,7 +508,7 @@ func CheckCSRF(r *http.Request) bool {
 		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
 			reqHost = strings.Split(xfh, ",")[0]
 		}
-		if !strings.EqualFold(u.Host, strings.TrimSpace(reqHost)) {
+		if !strings.EqualFold(stripDefaultPort(u.Host), stripDefaultPort(reqHost)) {
 			return false
 		}
 	}

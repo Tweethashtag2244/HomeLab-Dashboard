@@ -18,7 +18,20 @@ services:
       - TZ=Asia/Kolkata
       - PUID=1000
       - PGID=982
-      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3006,admin.homelab.example.com,localhost:3006,127.0.0.1:3007,100.64.0.100:3006
+      - LOG_TARGETS=stdout
+      - NODE_OPTIONS=--max-old-space-size=128
+      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3006,admin.homelab.example.com,dashboard.homelab.example.com,localhost:3006,127.0.0.1:3007,100.64.0.100:3006
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider -Y off http://127.0.0.1:3000/api/healthcheck || exit 1"]
+      interval: 5m
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"
     deploy:
       resources:
         limits:

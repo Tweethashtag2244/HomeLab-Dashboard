@@ -26,3 +26,6 @@ layout:
   On-Demand Utilities:
     style: row
     columns: 3
+  Dependencies & Backends:
+    style: row
+    columns: 4

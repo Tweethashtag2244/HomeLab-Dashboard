@@ -13,9 +13,26 @@ import (
 	"os/exec"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
+
+type ContainerPort struct {
+	IP          string `json:"ip,omitempty"`
+	PrivatePort int    `json:"private_port"`
+	PublicPort  int    `json:"public_port,omitempty"`
+	Type        string `json:"type"`
+}
+
+type ContainerInspectInfo struct {
+	Name         string `json:"name"`
+	Image        string `json:"image"`
+	Running      bool   `json:"running"`
+	NetworkMode  string `json:"network_mode"`
+	PublicPorts  []int  `json:"public_ports"`
+	ExposedPorts []int  `json:"exposed_ports"`
+}
 
 var validContainerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 
@@ -39,15 +56,16 @@ var onDemandContainers = map[string]struct {
 }
 
 type ContainerSummary struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Label     string `json:"label"`
-	Image     string `json:"image"`
-	State     string `json:"state"`
-	Status    string `json:"status"`
-	Project   string `json:"project"`
-	Protected bool   `json:"protected"`
-	OnDemand  bool   `json:"on_demand"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Label     string          `json:"label"`
+	Image     string          `json:"image"`
+	State     string          `json:"state"`
+	Status    string          `json:"status"`
+	Project   string          `json:"project"`
+	Protected bool            `json:"protected"`
+	OnDemand  bool            `json:"on_demand"`
+	Ports     []ContainerPort `json:"ports,omitempty"`
 }
 
 type DockerClient struct {
@@ -63,6 +81,9 @@ func NewDockerClient(sockPath string) *DockerClient {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", sockPath)
 		},
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     30 * time.Second,
 	}
 	return &DockerClient{
 		http: &http.Client{
@@ -93,6 +114,12 @@ func (dc *DockerClient) ListContainers(ctx context.Context) ([]ContainerSummary,
 		State  string            `json:"State"`
 		Status string            `json:"Status"`
 		Labels map[string]string `json:"Labels"`
+		Ports  []struct {
+			IP          string `json:"IP"`
+			PrivatePort int    `json:"PrivatePort"`
+			PublicPort  int    `json:"PublicPort"`
+			Type        string `json:"Type"`
+		} `json:"Ports"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return nil, err
@@ -116,6 +143,39 @@ func (dc *DockerClient) ListContainers(ctx context.Context) ([]ContainerSummary,
 		if len(shortID) > 12 {
 			shortID = shortID[:12]
 		}
+		seenPorts := make(map[string]bool)
+		ports := make([]ContainerPort, 0, len(c.Ports))
+		for _, p := range c.Ports {
+			pt := strings.ToLower(strings.TrimSpace(p.Type))
+			if pt == "" {
+				pt = "tcp"
+			}
+			key := fmt.Sprintf("%d:%d:%s", p.PublicPort, p.PrivatePort, pt)
+			if seenPorts[key] {
+				continue
+			}
+			seenPorts[key] = true
+			ports = append(ports, ContainerPort{
+				IP:          p.IP,
+				PrivatePort: p.PrivatePort,
+				PublicPort:  p.PublicPort,
+				Type:        pt,
+			})
+		}
+		sort.Slice(ports, func(i, j int) bool {
+			piHas := ports[i].PublicPort > 0
+			pjHas := ports[j].PublicPort > 0
+			if piHas != pjHas {
+				return piHas
+			}
+			if ports[i].Type != ports[j].Type {
+				return ports[i].Type == "tcp"
+			}
+			if ports[i].PublicPort != ports[j].PublicPort {
+				return ports[i].PublicPort < ports[j].PublicPort
+			}
+			return ports[i].PrivatePort < ports[j].PrivatePort
+		})
 		out = append(out, ContainerSummary{
 			ID:        shortID,
 			Name:      name,
@@ -126,6 +186,7 @@ func (dc *DockerClient) ListContainers(ctx context.Context) ([]ContainerSummary,
 			Project:   c.Labels["com.docker.compose.project"],
 			Protected: protectedContainers[name],
 			OnDemand:  isOD,
+			Ports:     ports,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -138,6 +199,115 @@ func (dc *DockerClient) ListContainers(ctx context.Context) ([]ContainerSummary,
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
 	return out, nil
+}
+
+// GetContainerPID inspects a container over the Docker unix socket and returns its host PID and running state.
+func (dc *DockerClient) GetContainerPID(ctx context.Context, name string) (int, bool, error) {
+	if !validContainerName.MatchString(name) {
+		return 0, false, errors.New("invalid container name")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://docker/containers/%s/json", name), nil)
+	if err != nil {
+		return 0, false, err
+	}
+	resp, err := dc.http.Do(req)
+	if err != nil {
+		return 0, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return 0, false, fmt.Errorf("docker inspect %s HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed struct {
+		State struct {
+			Running bool `json:"Running"`
+			Pid     int  `json:"Pid"`
+		} `json:"State"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&parsed); err != nil {
+		return 0, false, err
+	}
+	return parsed.State.Pid, parsed.State.Running, nil
+}
+
+// InspectContainerPorts reads configured host port bindings and exposed ports even when stopped.
+func (dc *DockerClient) InspectContainerPorts(ctx context.Context, name string) (ContainerInspectInfo, error) {
+	if !validContainerName.MatchString(name) {
+		return ContainerInspectInfo{}, errors.New("invalid container name")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://docker/containers/%s/json", name), nil)
+	if err != nil {
+		return ContainerInspectInfo{}, err
+	}
+	resp, err := dc.http.Do(req)
+	if err != nil {
+		return ContainerInspectInfo{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return ContainerInspectInfo{}, fmt.Errorf("docker inspect %s HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed struct {
+		Name  string `json:"Name"`
+		State struct {
+			Running bool `json:"Running"`
+		} `json:"State"`
+		Config struct {
+			Image        string              `json:"Image"`
+			ExposedPorts map[string]struct{} `json:"ExposedPorts"`
+		} `json:"Config"`
+		HostConfig struct {
+			NetworkMode  string `json:"NetworkMode"`
+			PortBindings map[string][]struct {
+				HostIP   string `json:"HostIp"`
+				HostPort string `json:"HostPort"`
+			} `json:"PortBindings"`
+		} `json:"HostConfig"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&parsed); err != nil {
+		return ContainerInspectInfo{}, err
+	}
+	pubSeen := map[int]bool{}
+	var pubPorts []int
+	for k, bindings := range parsed.HostConfig.PortBindings {
+		if strings.HasSuffix(strings.ToLower(k), "/udp") {
+			continue
+		}
+		for _, b := range bindings {
+			if p, err := strconv.Atoi(strings.TrimSpace(b.HostPort)); err == nil && p > 0 && !pubSeen[p] {
+				pubSeen[p] = true
+				pubPorts = append(pubPorts, p)
+			}
+		}
+	}
+	expSeen := map[int]bool{}
+	var expPorts []int
+	for k := range parsed.Config.ExposedPorts {
+		if strings.HasSuffix(strings.ToLower(k), "/udp") {
+			continue
+		}
+		portPart := strings.SplitN(k, "/", 2)[0]
+		if p, err := strconv.Atoi(strings.TrimSpace(portPart)); err == nil && p > 0 && !expSeen[p] {
+			expSeen[p] = true
+			expPorts = append(expPorts, p)
+		}
+	}
+	sort.Ints(pubPorts)
+	sort.Ints(expPorts)
+	cName := strings.TrimPrefix(parsed.Name, "/")
+	if cName == "" {
+		cName = name
+	}
+	return ContainerInspectInfo{
+		Name:         cName,
+		Image:        parsed.Config.Image,
+		Running:      parsed.State.Running,
+		NetworkMode:  parsed.HostConfig.NetworkMode,
+		PublicPorts:  pubPorts,
+		ExposedPorts: expPorts,
+	}, nil
 }
 
 func (dc *DockerClient) ContainerAction(ctx context.Context, name, action string) error {

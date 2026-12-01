@@ -60,6 +60,34 @@ var (
 	validTaskID      = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 )
 
+type seerrServersEntry struct {
+	at      time.Time
+	servers []SeerrServiceServer
+}
+
+type seerrMetaEntry struct {
+	at      time.Time
+	title   string
+	year    string
+	seasons []int
+}
+
+type seerrOverviewEntry struct {
+	at       time.Time
+	overview SeerrOverview
+}
+
+type jfTasksEntry struct {
+	at         time.Time
+	anyRunning bool
+	tasks      []JellyfinTask
+}
+
+type jfSummaryEntry struct {
+	at      time.Time
+	summary JellyfinCounts
+}
+
 type AppController struct {
 	cfg    *AppConfig
 	docker *DockerClient
@@ -71,22 +99,53 @@ type AppController struct {
 
 	qbitMu   sync.Mutex
 	qbitHTTP *http.Client
+
+	cacheMu            sync.Mutex
+	seerrServersCache  map[string]seerrServersEntry
+	seerrMetaCache     map[string]seerrMetaEntry
+	seerrOverviewCache map[string]seerrOverviewEntry
+	jfTasksCache       jfTasksEntry
+	jfSummaryCache     jfSummaryEntry
 }
 
 func NewAppController(cfg *AppConfig, docker *DockerClient) *AppController {
 	jar, _ := cookiejar.New(nil)
+	tr := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     30 * time.Second,
+	}
 	return &AppController{
 		cfg:             cfg,
 		docker:          docker,
-		http:            &http.Client{Timeout: 10 * time.Second},
+		http:            &http.Client{Transport: tr, Timeout: 10 * time.Second},
 		qbitBaseURL:     "http://127.0.0.1:8701",
 		seerrBaseURL:    "http://127.0.0.1:5055",
 		jellyfinBaseURL: "http://127.0.0.1:8097",
 		qbitHTTP: &http.Client{
-			Jar:     jar,
-			Timeout: 10 * time.Second,
+			Jar:       jar,
+			Transport: tr,
+			Timeout:   10 * time.Second,
 		},
+		seerrServersCache:  make(map[string]seerrServersEntry),
+		seerrMetaCache:     make(map[string]seerrMetaEntry),
+		seerrOverviewCache: make(map[string]seerrOverviewEntry),
 	}
+}
+
+func (ac *AppController) invalidateSeerrOverview() {
+	ac.cacheMu.Lock()
+	defer ac.cacheMu.Unlock()
+	if ac.seerrOverviewCache != nil {
+		clear(ac.seerrOverviewCache)
+	}
+}
+
+func (ac *AppController) invalidateJellyfinCache() {
+	ac.cacheMu.Lock()
+	defer ac.cacheMu.Unlock()
+	ac.jfTasksCache = jfTasksEntry{}
+	ac.jfSummaryCache = jfSummaryEntry{}
 }
 
 // ---------- qBittorrent (Granular Control & Queue Priority) ----------
@@ -735,6 +794,17 @@ func (ac *AppController) seerrGetJSON(ctx context.Context, key, path string, dst
 }
 
 func (ac *AppController) seerrFetchServers(ctx context.Context, key, service string) []SeerrServiceServer {
+	ac.cacheMu.Lock()
+	if ac.seerrServersCache != nil {
+		if ent, ok := ac.seerrServersCache[service]; ok && time.Since(ent.at) < 5*time.Minute {
+			cp := make([]SeerrServiceServer, len(ent.servers))
+			copy(cp, ent.servers)
+			ac.cacheMu.Unlock()
+			return cp
+		}
+	}
+	ac.cacheMu.Unlock()
+
 	var list []struct {
 		ID                   int    `json:"id"`
 		Name                 string `json:"name"`
@@ -798,6 +868,14 @@ func (ac *AppController) seerrFetchServers(ctx context.Context, key, service str
 		}
 		out = append(out, srv)
 	}
+	ac.cacheMu.Lock()
+	if ac.seerrServersCache == nil {
+		ac.seerrServersCache = make(map[string]seerrServersEntry)
+	}
+	cp := make([]SeerrServiceServer, len(out))
+	copy(cp, out)
+	ac.seerrServersCache[service] = seerrServersEntry{at: time.Now(), servers: cp}
+	ac.cacheMu.Unlock()
 	return out
 }
 
@@ -818,6 +896,17 @@ func (ac *AppController) SeerrRequests(ctx context.Context, filter string, take 
 	if take > 50 {
 		take = 50
 	}
+
+	ovCacheKey := fmt.Sprintf("%s:%d", filter, take)
+	ac.cacheMu.Lock()
+	if ac.seerrOverviewCache != nil {
+		if ent, ok := ac.seerrOverviewCache[ovCacheKey]; ok && time.Since(ent.at) < 10*time.Second {
+			cached := ent.overview
+			ac.cacheMu.Unlock()
+			return cached, nil
+		}
+	}
+	ac.cacheMu.Unlock()
 
 	ov := SeerrOverview{
 		Filter:        filter,
@@ -928,6 +1017,12 @@ func (ac *AppController) SeerrRequests(ctx context.Context, filter string, take 
 			AllSeasons:        meta.seasons,
 		})
 	}
+	ac.cacheMu.Lock()
+	if ac.seerrOverviewCache == nil {
+		ac.seerrOverviewCache = make(map[string]seerrOverviewEntry)
+	}
+	ac.seerrOverviewCache[ovCacheKey] = seerrOverviewEntry{at: time.Now(), overview: ov}
+	ac.cacheMu.Unlock()
 	return ov, nil
 }
 
@@ -943,6 +1038,16 @@ func (ac *AppController) seerrLookupMeta(ctx context.Context, key, mType string,
 	if tmdbID <= 0 {
 		return "Unknown Title", "", nil
 	}
+	metaKey := fmt.Sprintf("%s:%d", mType, tmdbID)
+	ac.cacheMu.Lock()
+	if ac.seerrMetaCache != nil {
+		if ent, ok := ac.seerrMetaCache[metaKey]; ok && time.Since(ent.at) < 30*time.Minute {
+			ac.cacheMu.Unlock()
+			return ent.title, ent.year, ent.seasons
+		}
+	}
+	ac.cacheMu.Unlock()
+
 	ep := "movie"
 	if mType == "tv" {
 		ep = "tv"
@@ -983,6 +1088,12 @@ func (ac *AppController) seerrLookupMeta(ctx context.Context, key, mType string,
 		}
 		sort.Ints(allSeasons)
 	}
+	ac.cacheMu.Lock()
+	if ac.seerrMetaCache == nil || len(ac.seerrMetaCache) > 500 {
+		ac.seerrMetaCache = make(map[string]seerrMetaEntry)
+	}
+	ac.seerrMetaCache[metaKey] = seerrMetaEntry{at: time.Now(), title: title, year: year, seasons: allSeasons}
+	ac.cacheMu.Unlock()
 	return title, year, allSeasons
 }
 
@@ -1046,6 +1157,7 @@ func (ac *AppController) SeerrEdit(ctx context.Context, in SeerrEditReq) (string
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("Jellyseerr edit HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	ac.invalidateSeerrOverview()
 
 	if in.ApproveAfter {
 		if err := ac.SeerrRespond(ctx, in.ID, "approve"); err != nil {
@@ -1089,6 +1201,7 @@ func (ac *AppController) SeerrRespond(ctx context.Context, id int, action string
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		return fmt.Errorf("Jellyseerr %s HTTP %d: %s", action, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
+	ac.invalidateSeerrOverview()
 	return nil
 }
 
@@ -1123,6 +1236,21 @@ func (ac *AppController) JellyfinTasks(ctx context.Context) ([]JellyfinTask, err
 	if key == "" {
 		return nil, errors.New("JELLYFIN_API_KEY not configured")
 	}
+	ac.cacheMu.Lock()
+	if !ac.jfTasksCache.at.IsZero() {
+		ttl := 5 * time.Second
+		if ac.jfTasksCache.anyRunning {
+			ttl = 1500 * time.Millisecond
+		}
+		if time.Since(ac.jfTasksCache.at) < ttl {
+			cp := make([]JellyfinTask, len(ac.jfTasksCache.tasks))
+			copy(cp, ac.jfTasksCache.tasks)
+			ac.cacheMu.Unlock()
+			return cp, nil
+		}
+	}
+	ac.cacheMu.Unlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ac.jellyfinBaseURL+"/ScheduledTasks?isHidden=false", nil)
 	if err != nil {
 		return nil, err
@@ -1154,7 +1282,11 @@ func (ac *AppController) JellyfinTasks(ctx context.Context) ([]JellyfinTask, err
 		return nil, err
 	}
 	out := make([]JellyfinTask, 0, len(raw))
+	anyRunning := false
 	for _, r := range raw {
+		if r.State == "Running" || r.State == "Cancelling" {
+			anyRunning = true
+		}
 		cat := strings.TrimSpace(r.Category)
 		if cat == "" {
 			cat = "Other"
@@ -1207,6 +1339,11 @@ func (ac *AppController) JellyfinTasks(ctx context.Context) ([]JellyfinTask, err
 		}
 		return out[i].Name < out[j].Name
 	})
+	ac.cacheMu.Lock()
+	cp := make([]JellyfinTask, len(out))
+	copy(cp, out)
+	ac.jfTasksCache = jfTasksEntry{at: time.Now(), anyRunning: anyRunning, tasks: cp}
+	ac.cacheMu.Unlock()
 	return out, nil
 }
 
@@ -1244,6 +1381,7 @@ func (ac *AppController) JellyfinTaskAction(ctx context.Context, taskID, action 
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		return "", fmt.Errorf("Jellyfin task %s HTTP %d: %s", action, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
+	ac.invalidateJellyfinCache()
 	return "Jellyfin scheduled task " + verb, nil
 }
 
@@ -1319,7 +1457,15 @@ func (ac *AppController) JellyfinSummary(ctx context.Context) (JellyfinCounts, e
 	if key == "" {
 		return JellyfinCounts{}, errors.New("JELLYFIN_API_KEY not configured")
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8097/Items/Counts", nil)
+	ac.cacheMu.Lock()
+	if !ac.jfSummaryCache.at.IsZero() && time.Since(ac.jfSummaryCache.at) < 15*time.Second {
+		cached := ac.jfSummaryCache.summary
+		ac.cacheMu.Unlock()
+		return cached, nil
+	}
+	ac.cacheMu.Unlock()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ac.jellyfinBaseURL+"/Items/Counts", nil)
 	req.Header.Set("Authorization", fmt.Sprintf("MediaBrowser Token=%q", key))
 	resp, err := ac.http.Do(req)
 	if err != nil {
@@ -1338,12 +1484,16 @@ func (ac *AppController) JellyfinSummary(ctx context.Context) (JellyfinCounts, e
 		return JellyfinCounts{}, err
 	}
 	sessions, _ := ac.JellyfinSessions(ctx)
-	return JellyfinCounts{
+	res := JellyfinCounts{
 		Movies:   raw.MovieCount,
 		Series:   raw.SeriesCount,
 		Episodes: raw.EpisodeCount,
 		Streams:  len(sessions),
-	}, nil
+	}
+	ac.cacheMu.Lock()
+	ac.jfSummaryCache = jfSummaryEntry{at: time.Now(), summary: res}
+	ac.cacheMu.Unlock()
+	return res, nil
 }
 
 func (ac *AppController) JellyfinStopSession(ctx context.Context, sessionID string) error {
@@ -1354,7 +1504,7 @@ func (ac *AppController) JellyfinStopSession(ctx context.Context, sessionID stri
 	if strings.TrimSpace(sessionID) == "" {
 		return errors.New("missing session id")
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:8097/Sessions/%s/Playing/Stop", url.PathEscape(sessionID)), nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/Sessions/%s/Playing/Stop", ac.jellyfinBaseURL, url.PathEscape(sessionID)), nil)
 	req.Header.Set("Authorization", fmt.Sprintf("MediaBrowser Token=%q", key))
 	resp, err := ac.http.Do(req)
 	if err != nil {
@@ -1364,6 +1514,7 @@ func (ac *AppController) JellyfinStopSession(ctx context.Context, sessionID stri
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("Jellyfin stop HTTP %d", resp.StatusCode)
 	}
+	ac.invalidateJellyfinCache()
 	return nil
 }
 
@@ -1379,7 +1530,7 @@ func (ac *AppController) TriggerAppAction(ctx context.Context, app, action strin
 		if key == "" {
 			return "", errors.New("JELLYFIN_API_KEY not configured")
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:8097/Library/Refresh", nil)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ac.jellyfinBaseURL+"/Library/Refresh", nil)
 		req.Header.Set("Authorization", fmt.Sprintf("MediaBrowser Token=%q", key))
 		resp, err := ac.http.Do(req)
 		if err != nil {
@@ -1389,6 +1540,7 @@ func (ac *AppController) TriggerAppAction(ctx context.Context, app, action strin
 		if resp.StatusCode >= 300 {
 			return "", fmt.Errorf("Jellyfin scan HTTP %d", resp.StatusCode)
 		}
+		ac.invalidateJellyfinCache()
 		return "Jellyfin library scan triggered", nil
 
 	case "sonarr":

@@ -59,7 +59,7 @@
 
 - Photos, Files & Search:
     - Immich:
-        icon: immich.png
+        icon: sh-immich
         href: http://192.168.1.100:2283
         description: Photos & OpenVINO ML
         server: casavault
@@ -221,7 +221,7 @@
         description: 192.168.1.92 · Tailscale Peer
         ping: 192.168.1.92
     - TP-Link Archer C6 AP:
-        icon: tp-link.png
+        icon: sh-tp-link
         href: http://192.168.1.244
         description: Local 1 Gbps Wi-Fi AP
         siteMonitor: http://192.168.1.244
@@ -268,3 +268,25 @@
         description: Self-Hosted Cloud Drive
         server: casavault
         container: nextcloud
+
+- Dependencies & Backends:
+    - Immich ML:
+        icon: mdi-brain
+        description: OpenVINO Face & CLIP ML Engine
+        server: casavault
+        container: immich_machine_learning
+    - Immich Postgres:
+        icon: postgresql.png
+        description: PostgreSQL 18 + VectorChord DB
+        server: casavault
+        container: immich_postgres
+    - Immich Valkey:
+        icon: sh-valkey
+        description: Valkey 8 Cache & Job Queue (Immich)
+        server: casavault
+        container: immich_redis
+    - SearXNG Redis:
+        icon: redis.png
+        description: Redis Rate-Limit & Cache (SearXNG)
+        server: casavault
+        container: searxng-redis

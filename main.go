@@ -2,14 +2,21 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"mime"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -18,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -47,6 +55,8 @@ func main() {
 	publicCustomJS := envOr("CASAVAULT_PUBLIC_CUSTOM_JS", filepath.Join(homepageDir, "public", "custom.js"))
 	publicPresetsPath := envOr("CASAVAULT_PUBLIC_PRESETS_PATH", "/etc/casavault-home/public-presets.json")
 	adminServicesPath := envOr("CASAVAULT_ADMIN_SERVICES_YAML", filepath.Join(homepageDir, "admin", "services.yaml"))
+	adminSettingsPath := envOr("CASAVAULT_ADMIN_SETTINGS_YAML", filepath.Join(homepageDir, "admin", "settings.yaml"))
+	adminEnvPath := envOr("CASAVAULT_ADMIN_ENV", filepath.Join(homepageDir, "admin.env"))
 	publicServicesPath := envOr("CASAVAULT_PUBLIC_SERVICES_YAML", filepath.Join(homepageDir, "public", "services.yaml"))
 	publicSettingsPath := envOr("CASAVAULT_PUBLIC_SETTINGS_YAML", filepath.Join(homepageDir, "public", "settings.yaml"))
 	urlsJSONPath := envOr("CASAVAULT_URLS_JSON", filepath.Join(homepageDir, "urls.json"))
@@ -97,21 +107,48 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to initialize public catalog manager: %v", err)
 	}
+	adminServices := NewAdminServiceManager(
+		adminServicesPath,
+		adminSettingsPath,
+		adminEnvPath,
+		urlsJSONPath,
+		"/var/lib/casavault-home/backups",
+		dockerClient,
+		pubCatalog,
+	)
 
 	target, err := url.Parse(upstreamURL)
 	if err != nil {
 		log.Fatalf("invalid upstream URL: %v", err)
 	}
+	proxyTransport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       2 * time.Second, // Strictly below Next.js Keep-Alive: timeout=5 to avoid stale-socket 502s
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = proxyTransport
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
-		origHost := req.Host
+		origHost := strings.TrimSpace(req.Host)
+		if xfh := strings.TrimSpace(req.Header.Get("X-Forwarded-Host")); xfh != "" {
+			if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); first != "" {
+				origHost = first
+			}
+		}
+		origHost = stripDefaultPort(origHost)
 		origDirector(req)
 		// Preserve Host header so Homepage's HOMEPAGE_ALLOWED_HOSTS validates cleanly
 		req.Host = origHost
 		req.Header.Set("X-Forwarded-Host", origHost)
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		log.Printf("reverse proxy error (%s %s host=%s): %v", r.Method, r.URL.Path, r.Host, err)
 		http.Error(w, "Admin Homepage backend (127.0.0.1:3007) temporarily unavailable", http.StatusBadGateway)
 	}
 
@@ -119,6 +156,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("embed sub: %v", err)
 	}
+	embeddedAssets, err := buildEmbeddedAssets(staticSub)
+	if err != nil {
+		log.Fatalf("build embedded assets: %v", err)
+	}
+	dockerCache := newDockerProxyCache(target, proxyTransport)
 	loginHTML, err := webFS.ReadFile("web/login.html")
 	if err != nil {
 		log.Fatalf("embed login.html: %v", err)
@@ -138,7 +180,7 @@ func main() {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Cache-Control", "no-cache")
 		cfg := appearance.Get()
-		writeJSON(w, 200, map[string]any{
+		writeJSONR(w, r, 200, map[string]any{
 			"updated_at":   cfg.UpdatedAt,
 			"public_dark":  cfg.PublicDark,
 			"public_light": cfg.PublicLight,
@@ -201,10 +243,9 @@ func main() {
 				http.Redirect(w, r, "/", http.StatusFound)
 				return
 			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			page := strings.ReplaceAll(string(loginHTML), "__TOTP_ENABLED__", fmt.Sprintf("%v", authMgr.TOTPEnabled()))
-			_, _ = w.Write([]byte(page))
+			writeCompressedResponse(w, r, http.StatusOK, "text/html; charset=utf-8", []byte(page), nil)
 
 		case http.MethodPost:
 			ip := ClientIP(r)
@@ -267,15 +308,14 @@ func main() {
 		}
 	}
 
-	// Authenticated static assets injected into Homepage Admin
-	staticServer := http.StripPrefix("/ctrl/static/", http.FileServer(http.FS(staticSub)))
+	// Authenticated static assets injected into Homepage Admin (pre-gzipped + ETag)
+	staticHandler := serveEmbeddedAssets(embeddedAssets)
 	mux.HandleFunc("/ctrl/static/", func(w http.ResponseWriter, r *http.Request) {
 		if !authMgr.IsAuthenticated(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		w.Header().Set("Cache-Control", "no-cache")
-		staticServer.ServeHTTP(w, r)
+		staticHandler(w, r)
 	})
 
 	// Telemetry (pull-only!)
@@ -285,7 +325,7 @@ func main() {
 			return
 		}
 		snap := telemetry.Collect(r.Context())
-		writeJSON(w, 200, snap)
+		writeJSONR(w, r, 200, snap)
 	}, false))
 
 	// Appearance, Wallpaper & Layout Controls (Admin Dark/Light + Public Dark/Light + Top/Left/Right)
@@ -360,7 +400,7 @@ func main() {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, cat)
+		writeJSONR(w, r, 200, cat)
 	}, false))
 
 	mux.HandleFunc("/ctrl/api/public/publish", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -441,6 +481,99 @@ func main() {
 			"removed": removed,
 			"message": msg,
 			"catalog": cat,
+		})
+	}, true))
+
+	// Admin Dashboard Services Management (Add/Edit/Delete + Container Discovery + Dual-URL Sync)
+	mux.HandleFunc("/ctrl/api/services", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		state, err := adminServices.GetState(r.Context())
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSONR(w, r, 200, state)
+	}, false))
+
+	mux.HandleFunc("/ctrl/api/services/container-info", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		cName := strings.TrimSpace(r.URL.Query().Get("name"))
+		if cName == "" {
+			writeJSON(w, 400, map[string]string{"error": "container name query parameter is required"})
+			return
+		}
+		info, err := dockerClient.InspectContainerPorts(r.Context(), cName)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		ports := info.PublicPorts
+		if len(ports) == 0 {
+			ports = info.ExposedPorts
+		}
+		sName, sIcon, sPort, sHref := adminServices.SuggestContainerDefaults(info.Name, info.Image, ports)
+		writeJSON(w, 200, map[string]any{
+			"info":           info,
+			"suggested_name": sName,
+			"suggested_icon": sIcon,
+			"suggested_port": sPort,
+			"suggested_href": sHref,
+		})
+	}, false))
+
+	mux.HandleFunc("/ctrl/api/services/save", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req AdminServiceSaveReq
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		resp, err := adminServices.Upsert(r.Context(), req)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		dockerCache.Invalidate()
+		writeJSONR(w, r, 200, resp)
+	}, true))
+
+	mux.HandleFunc("/ctrl/api/services/delete", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Name             string `json:"name"`
+			AlsoRemovePublic bool   `json:"also_remove_public"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		state, removed, err := adminServices.Delete(r.Context(), req.Name, req.AlsoRemovePublic)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		dockerCache.Invalidate()
+		msg := fmt.Sprintf("Removed %s from Admin Dashboard", strings.TrimSpace(req.Name))
+		if !removed {
+			msg = fmt.Sprintf("%s was not found on Admin Dashboard", strings.TrimSpace(req.Name))
+		}
+		writeJSONR(w, r, 200, map[string]any{
+			"ok":      true,
+			"removed": removed,
+			"message": msg,
+			"state":   state,
 		})
 	}, true))
 
@@ -540,7 +673,7 @@ func main() {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"containers": list})
+		writeJSONR(w, r, 200, map[string]any{"containers": list})
 	}, false))
 
 	mux.HandleFunc("/ctrl/api/containers/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -559,12 +692,16 @@ func main() {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		dockerCache.Invalidate()
+		if name == "gluetun" {
+			telemetry.InvalidateVPN()
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "message": fmt.Sprintf("Container %s: %s complete", name, action)})
 	}, true))
 
 	// qBittorrent (Deep Granular & Queue Priority Controls)
 	mux.HandleFunc("/ctrl/api/qbit/summary", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, apps.QBitSummary(r.Context()))
+		writeJSONR(w, r, 200, apps.QBitSummary(r.Context()))
 	}, false))
 
 	mux.HandleFunc("/ctrl/api/qbit/action", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -607,7 +744,7 @@ func main() {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, ov)
+		writeJSONR(w, r, 200, ov)
 	}, false))
 
 	mux.HandleFunc("/ctrl/api/seerr/edit", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -672,7 +809,7 @@ func main() {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"tasks": tasks})
+		writeJSONR(w, r, 200, map[string]any{"tasks": tasks})
 	}, false))
 
 	mux.HandleFunc("/ctrl/api/apps/jellyfin/tasks/action", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -733,6 +870,10 @@ func main() {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
+		if req.App == "gluetun" {
+			dockerCache.Invalidate()
+			telemetry.InvalidateVPN()
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "message": msg})
 	}, true))
 
@@ -764,6 +905,16 @@ func main() {
 			http.Redirect(w, r, "/ctrl/login", http.StatusFound)
 			return
 		}
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/api/docker/stats":
+				dockerCache.Serve(w, r, 20*time.Second)
+				return
+			case "/api/docker/statuses":
+				dockerCache.Serve(w, r, 10*time.Second)
+				return
+			}
+		}
 		proxy.ServeHTTP(w, r)
 	})
 
@@ -771,6 +922,7 @@ func main() {
 		Addr:              listenAddr,
 		Handler:           securityHeaders(mux),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -797,8 +949,246 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+func acceptsGzip(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip")
+}
+
+func gzipBytes(raw []byte) []byte {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil
+	}
+	if _, err := gw.Write(raw); err != nil {
+		return nil
+	}
+	if err := gw.Close(); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func writeCompressedResponse(w http.ResponseWriter, r *http.Request, status int, contentType string, raw, preGz []byte) {
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	if acceptsGzip(r) && len(raw) >= 512 {
+		gz := preGz
+		if len(gz) == 0 {
+			gz = gzipBytes(raw)
+		}
+		if len(gz) > 0 && len(gz) < len(raw) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+			w.WriteHeader(status)
+			_, _ = w.Write(gz)
+			return
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONR(w http.ResponseWriter, r *http.Request, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeCompressedResponse(w, r, status, "application/json; charset=utf-8", raw, nil)
+}
+
+type embeddedAsset struct {
+	raw         []byte
+	gz          []byte
+	etag        string
+	contentType string
+}
+
+func buildEmbeddedAssets(fsys fs.FS) (map[string]*embeddedAsset, error) {
+	assets := make(map[string]*embeddedAsset)
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		ct := mime.TypeByExtension(filepath.Ext(p))
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		sum := sha256.Sum256(raw)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		assets[p] = &embeddedAsset{
+			raw:         raw,
+			gz:          gzipBytes(raw),
+			etag:        etag,
+			contentType: ct,
+		}
+		return nil
+	})
+	return assets, err
+}
+
+func serveEmbeddedAssets(assets map[string]*embeddedAsset) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rel := strings.TrimPrefix(r.URL.Path, "/ctrl/static/")
+		rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+rel)), "/")
+		asset, ok := assets[rel]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("ETag", asset.etag)
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Cache-Control", "no-cache")
+		if r.Header.Get("If-None-Match") == asset.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", asset.contentType)
+			if acceptsGzip(r) && len(asset.gz) > 0 && len(asset.gz) < len(asset.raw) {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.Itoa(len(asset.gz)))
+			} else {
+				w.Header().Set("Content-Length", strconv.Itoa(len(asset.raw)))
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		writeCompressedResponse(w, r, http.StatusOK, asset.contentType, asset.raw, asset.gz)
+	}
+}
+
+type dockerCacheEntry struct {
+	status      int
+	contentType string
+	raw         []byte
+	gz          []byte
+	expiresAt   time.Time
+}
+
+type dockerProxyCache struct {
+	upstream *url.URL
+	client   *http.Client
+
+	mu       sync.Mutex
+	entries  map[string]dockerCacheEntry
+	inFlight map[string]chan struct{}
+}
+
+func newDockerProxyCache(upstream *url.URL, tr http.RoundTripper) *dockerProxyCache {
+	return &dockerProxyCache{
+		upstream: upstream,
+		client:   &http.Client{Transport: tr, Timeout: 15 * time.Second},
+		entries:  make(map[string]dockerCacheEntry),
+		inFlight: make(map[string]chan struct{}),
+	}
+}
+
+func (c *dockerProxyCache) Invalidate() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+func (c *dockerProxyCache) Serve(w http.ResponseWriter, r *http.Request, ttl time.Duration) {
+	key := r.URL.RequestURI()
+	for {
+		c.mu.Lock()
+		if ent, ok := c.entries[key]; ok && time.Now().Before(ent.expiresAt) {
+			c.mu.Unlock()
+			w.Header().Set("X-CasaVault-Cache", "HIT")
+			writeCompressedResponse(w, r, ent.status, ent.contentType, ent.raw, ent.gz)
+			return
+		}
+		if waitCh, busy := c.inFlight[key]; busy {
+			c.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-r.Context().Done():
+				return
+			}
+		}
+		waitCh := make(chan struct{})
+		c.inFlight[key] = waitCh
+		c.mu.Unlock()
+
+		ent, err := c.fetchUpstream(r)
+		c.mu.Lock()
+		if err == nil && ent.status == http.StatusOK {
+			ent.expiresAt = time.Now().Add(ttl)
+			c.entries[key] = ent
+		}
+		delete(c.inFlight, key)
+		close(waitCh)
+		c.mu.Unlock()
+
+		if err != nil {
+			http.Error(w, "Admin Homepage backend temporarily unavailable", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("X-CasaVault-Cache", "MISS")
+		writeCompressedResponse(w, r, ent.status, ent.contentType, ent.raw, ent.gz)
+		return
+	}
+}
+
+func (c *dockerProxyCache) fetchUpstream(r *http.Request) (dockerCacheEntry, error) {
+	targetURL := c.upstream.ResolveReference(&url.URL{Path: r.URL.Path, RawQuery: r.URL.RawQuery})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL.String(), nil)
+	if err != nil {
+		return dockerCacheEntry{}, err
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+		if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); first != "" {
+			reqHost = first
+		}
+	}
+	reqHost = stripDefaultPort(reqHost)
+	req.Host = reqHost
+	req.Header.Set("X-Forwarded-Host", reqHost)
+	if cHdr := r.Header.Get("Cookie"); cHdr != "" {
+		req.Header.Set("Cookie", cHdr)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return dockerCacheEntry{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return dockerCacheEntry{}, err
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/json; charset=utf-8"
+	}
+	var gz []byte
+	if len(raw) >= 512 {
+		gz = gzipBytes(raw)
+	}
+	return dockerCacheEntry{
+		status:      resp.StatusCode,
+		contentType: ct,
+		raw:         raw,
+		gz:          gz,
+	}, nil
 }

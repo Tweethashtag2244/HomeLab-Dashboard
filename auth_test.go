@@ -143,4 +143,13 @@ func TestRateLimiterAndCSRF(t *testing.T) {
 	if !CheckCSRF(r1) {
 		t.Fatalf("matching Origin + CSRF header should pass")
 	}
+
+	// Reverse-proxied HTTPS with default :443 port in X-Forwarded-Host
+	r2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3006/ctrl/api/services/save", nil)
+	r2.Header.Set("X-CasaVault-CSRF", "1")
+	r2.Header.Set("Origin", "https://dashboard.homelab.example.com")
+	r2.Header.Set("X-Forwarded-Host", "dashboard.homelab.example.com:443")
+	if !CheckCSRF(r2) {
+		t.Fatalf("HTTPS proxy Origin should match X-Forwarded-Host with :443")
+	}
 }

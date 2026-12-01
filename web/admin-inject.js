@@ -6,15 +6,58 @@
     var link = document.createElement('link');
     link.id = 'cv-admin-css';
     link.rel = 'stylesheet';
-    link.href = '/ctrl/static/admin-inject.css?v=9';
+    link.href = '/ctrl/static/admin-inject.css?v=13';
     document.head.appendChild(link);
+  }
+
+  // Pause Homepage background Docker stats/statuses SWR fetches when tab is hidden
+  var dockerFetchMem = Object.create(null);
+  window.__cvClearDockerCache = function () {
+    dockerFetchMem = Object.create(null);
+  };
+  if (typeof window.fetch === 'function') {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      var method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      var rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      if (method === 'GET' && rawUrl) {
+        var pathUrl = rawUrl;
+        try {
+          if (/^https?:\/\//i.test(rawUrl)) {
+            var parsed = new URL(rawUrl, window.location.origin);
+            if (parsed.origin === window.location.origin) pathUrl = parsed.pathname + parsed.search;
+            else pathUrl = '';
+          }
+        } catch (_) { pathUrl = ''; }
+        if (pathUrl.indexOf('/api/docker/stats') === 0 || pathUrl.indexOf('/api/docker/statuses') === 0) {
+          if (document.visibilityState === 'hidden' && Object.prototype.hasOwnProperty.call(dockerFetchMem, pathUrl)) {
+            return Promise.resolve(new Response(dockerFetchMem[pathUrl], {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' }
+            }));
+          }
+          return origFetch(input, init).then(function (resp) {
+            if (resp && resp.ok) {
+              try {
+                resp.clone().text().then(function (txt) {
+                  dockerFetchMem[pathUrl] = txt;
+                }).catch(function () {});
+              } catch (_) {}
+            }
+            return resp;
+          });
+        }
+      }
+      return origFetch(input, init);
+    };
   }
 
   // ===== 1. HOST-AWARE DUAL URL MAP =====
   var HOST = window.location.hostname;
   var IS_LOCAL = /^(192\.168\.|10\.|100\.|127\.|localhost$)/i.test(HOST);
+  var PUBLIC_REMOTE_URL = 'https://home.homelab.example.com';
 
-  var DUAL_URL_MAP = [
+  var BUILTIN_DUAL_URLS = [
     { local: 'http://192.168.1.100:8097', remote: 'https://jellyfin.homelab.example.com' },
     { local: 'http://192.168.1.100:5055', remote: 'https://jellyseerr.homelab.example.com' },
     { local: 'http://192.168.1.100:5000', remote: 'https://kavita.homelab.example.com' },
@@ -28,6 +71,22 @@
     { local: 'https://192.168.1.100:3001', remote: 'https://browser.homelab.example.com' },
     { local: 'https://192.168.1.10:8006', remote: 'https://proxmox.homelab.example.com' }
   ];
+  var DUAL_URL_MAP = BUILTIN_DUAL_URLS.slice();
+
+  function replaceDualUrlMap(list) {
+    if (!Array.isArray(list)) return;
+    var next = [];
+    var seen = Object.create(null);
+    list.forEach(function (pair) {
+      if (!pair || !pair.local || !pair.remote) return;
+      var k = normUrl(pair.local);
+      if (!k || seen[k]) return;
+      seen[k] = true;
+      next.push({ local: pair.local, remote: pair.remote });
+    });
+    DUAL_URL_MAP = next;
+    rewriteLinksAndStats();
+  }
 
   var ON_DEMAND_META = {
     'speedtest-librespeed-1-speedtest-librespeed-1-1': { label: 'LibreSpeed', local: 'http://192.168.1.100:32773', remote: 'https://speedtest.homelab.example.com' },
@@ -46,6 +105,37 @@
     mono:    "'JetBrains Mono', ui-monospace, monospace",
     system:  "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
   };
+
+  var FONT_URLS = {
+    inter:   'https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;400;500;600;700&display=swap',
+    space:   'https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap',
+    jakarta: 'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap',
+    outfit:  'https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap',
+    mono:    'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap'
+  };
+  var loadedFonts = Object.create(null);
+  function ensureFontLoaded(fontKey) {
+    var url = FONT_URLS[fontKey];
+    if (!url || loadedFonts[fontKey]) return;
+    loadedFonts[fontKey] = true;
+    if (!document.getElementById('cv-font-preconnect')) {
+      var pc1 = document.createElement('link');
+      pc1.id = 'cv-font-preconnect';
+      pc1.rel = 'preconnect';
+      pc1.href = 'https://fonts.googleapis.com';
+      document.head.appendChild(pc1);
+      var pc2 = document.createElement('link');
+      pc2.rel = 'preconnect';
+      pc2.href = 'https://fonts.gstatic.com';
+      pc2.crossOrigin = 'anonymous';
+      document.head.appendChild(pc2);
+    }
+    var l = document.createElement('link');
+    l.id = 'cv-font-' + fontKey;
+    l.rel = 'stylesheet';
+    l.href = url;
+    document.head.appendChild(l);
+  }
 
   function normUrl(u) { return (u || '').replace(/\/+$/, '').toLowerCase(); }
 
@@ -71,19 +161,26 @@
         var entry = DUAL_URL_MAP[i];
         if (n === normUrl(entry.local) || n === normUrl(entry.remote)) { matched = entry; break; }
       }
+      var card = a.closest('.service-card');
+      var isIconLink = a.classList.contains('service-icon');
+      if (isIconLink) {
+        a.querySelectorAll('.cv-lan-badge').forEach(function (x) { x.remove(); });
+      }
       if (matched) {
         var target = IS_LOCAL ? matched.local : matched.remote;
         if (a.getAttribute('href') !== target) a.setAttribute('href', target);
-      } else if (!IS_LOCAL && /^https?:\/\/192\.168\.29\./i.test(orig)) {
-        if (!a.querySelector('.cv-lan-badge')) {
-          var titleEl = a.querySelector('.service-title-text, .service-name') || a;
-          if (titleEl && !titleEl.querySelector('.cv-lan-badge')) {
-            var b = document.createElement('span');
-            b.className = 'cv-lan-badge';
-            b.textContent = 'LAN';
-            b.title = 'Local LAN / Tailscale only (' + orig + ')';
-            titleEl.appendChild(b);
-          }
+        a.querySelectorAll('.cv-lan-badge').forEach(function (x) { x.remove(); });
+        if (card) card.querySelectorAll('.cv-lan-badge').forEach(function (x) { x.remove(); });
+      } else if (!IS_LOCAL && !isIconLink && /^https?:\/\/192\.168\.1\./i.test(orig)) {
+        var nameEl = a.querySelector('.service-name');
+        if (nameEl && !(card && card.querySelector('.cv-lan-badge')) && !nameEl.querySelector('.cv-lan-badge')) {
+          var b = document.createElement('span');
+          b.className = 'cv-lan-badge';
+          b.textContent = 'LAN';
+          b.title = 'Local LAN / Tailscale only (' + orig + ')';
+          var descEl = nameEl.querySelector('.service-description');
+          if (descEl) nameEl.insertBefore(b, descEl);
+          else nameEl.appendChild(b);
         }
       }
     });
@@ -396,6 +493,7 @@
     var cardRad = Math.min(24, Math.max(8, slot.card_radius || 16));
 
     root.setProperty('--cv-font', FONT_STACKS[slot.font_family] || FONT_STACKS.inter);
+    ensureFontLoaded(slot.font_family || 'inter');
     root.setProperty('--cv-radius', cardRad + 'px');
     root.setProperty('--cv-accent', pal.accent || (isDark ? '#8b6cff' : '#6344f5'));
     root.setProperty('--cv-accent2', pal.accent2 || (isDark ? '#2ee6c5' : '#0a9d84'));
@@ -593,7 +691,7 @@
   function buildShell() {
     if (document.getElementById('cv-topbar-wrap')) return;
     var container = document.querySelector('#inner_wrapper > .container') || document.querySelector('#inner_wrapper') || document.body;
-    var pubHref = IS_LOCAL ? ('http://' + HOST + ':3005') : 'https://home.homelab.example.com';
+    var pubHref = IS_LOCAL ? ('http://' + HOST + ':3005') : PUBLIC_REMOTE_URL;
 
     var topWrap = document.createElement('div');
     topWrap.id = 'cv-topbar-wrap';
@@ -641,6 +739,7 @@
       '<div class="cv-drawer-head"><div class="cv-drawer-title">CASAVAULT // CONTROLS</div><button type="button" class="cv-btn cv-btn-sm" id="cv-close-drawer">✕ Close</button></div>' +
       '<div class="cv-tabs" id="cv-tabs">' +
         '<button type="button" class="cv-tab active" data-tab="appearance">🎨 Appearance</button>' +
+        '<button type="button" class="cv-tab" data-tab="services">➕ Services</button>' +
         '<button type="button" class="cv-tab" data-tab="public">🌐 Public</button>' +
         '<button type="button" class="cv-tab" data-tab="containers">Containers</button>' +
         '<button type="button" class="cv-tab" data-tab="qbit">qBittorrent</button>' +
@@ -722,11 +821,23 @@
   }
 
   // ===== 8. CLOCK & IN-PLACE TELEMETRY (ZERO DOM TEARDOWN FLASH!) =====
+  var clockTimer = null;
   function updateClock() {
     var now = new Date();
     var tEl = document.getElementById('cv-time'), dEl = document.getElementById('cv-date');
     if (tEl) tEl.textContent = now.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     if (dEl) dEl.textContent = now.toLocaleDateString([], { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+  }
+  function startClock() {
+    updateClock();
+    if (!clockTimer) {
+      clockTimer = setInterval(function () {
+        if (document.visibilityState === 'visible') updateClock();
+      }, 1000);
+    }
+  }
+  function stopClock() {
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
   }
 
   var telemetryTimer = null;
@@ -858,6 +969,7 @@
         btn.disabled = true; btn.textContent = '…';
         try {
           var res = await apiPost('/ctrl/api/containers/' + encodeURIComponent(cname) + '/' + act, {});
+          if (window.__cvClearDockerCache) window.__cvClearDockerCache();
           toast(res.message || (cname + ' ' + act));
           await pullOnDemand();
         } catch (err) { toast(err.message, true); btn.disabled = false; }
@@ -867,7 +979,12 @@
 
   function startPullLoop() {
     stopPullLoop();
-    if (document.visibilityState !== 'visible') return;
+    document.documentElement.classList.remove('cv-tab-hidden');
+    if (document.visibilityState !== 'visible') {
+      document.documentElement.classList.add('cv-tab-hidden');
+      return;
+    }
+    startClock();
     pullTelemetry();
     pullOnDemand();
     if (activeCanvasMode && !canvasAnimId && activeCanvasMode.motion !== 'static') {
@@ -875,9 +992,11 @@
     }
     var vid = document.querySelector('#cv-wallpaper-root video');
     if (vid) vid.play().catch(function () {});
-    telemetryTimer = setInterval(function () { if (document.visibilityState === 'visible') pullTelemetry(); }, 6000);
+    telemetryTimer = setInterval(function () { if (document.visibilityState === 'visible') pullTelemetry(); }, 10000);
   }
   function stopPullLoop() {
+    document.documentElement.classList.add('cv-tab-hidden');
+    stopClock();
     if (telemetryTimer) { clearInterval(telemetryTimer); telemetryTimer = null; }
     stopCanvasAnim();
     var vid = document.querySelector('#cv-wallpaper-root video');
@@ -2063,6 +2182,7 @@
     if (!body) return;
     body.innerHTML = '<div style="color:var(--cv-dim);font-size:13px">Loading…</div>';
     if (tab === 'appearance') return renderAppearanceTab(body);
+    if (tab === 'services') return renderServicesTab(body);
     if (tab === 'public') return renderPublicTab(body);
     if (tab === 'qbit') return renderQBitTab(body, false);
     if (tab === 'seerr') return renderSeerrTab(body);
@@ -2095,7 +2215,7 @@
               var cn = b.getAttribute('data-cn'), ca = b.getAttribute('data-ca'), prot = b.getAttribute('data-prot') === 'true';
               if (prot && !confirm('Confirm ' + ca.toUpperCase() + ' on core container "' + cn + '"?')) return;
               b.disabled = true;
-              try { var r = await apiPost('/ctrl/api/containers/' + encodeURIComponent(cn) + '/' + ca, {}); toast(r.message); renderDrawerTab('containers'); }
+              try { var r = await apiPost('/ctrl/api/containers/' + encodeURIComponent(cn) + '/' + ca, {}); if (window.__cvClearDockerCache) window.__cvClearDockerCache(); toast(r.message); renderDrawerTab('containers'); }
               catch (err) { toast(err.message, true); b.disabled = false; }
             });
           });
@@ -2164,18 +2284,7 @@
 
   function syncAdminDualUrlsFromCatalog(cat) {
     if (!cat || !Array.isArray(cat.dual_urls)) return;
-    cat.dual_urls.forEach(function (pair) {
-      if (!pair || !pair.local || !pair.remote) return;
-      var nl = normUrl(pair.local);
-      for (var i = 0; i < DUAL_URL_MAP.length; i++) {
-        if (normUrl(DUAL_URL_MAP[i].local) === nl) {
-          DUAL_URL_MAP[i].remote = pair.remote;
-          return;
-        }
-      }
-      DUAL_URL_MAP.push({ local: pair.local, remote: pair.remote });
-    });
-    rewriteLinksAndStats();
+    replaceDualUrlMap(cat.dual_urls);
   }
 
   async function loadPublicCatalog(force) {
@@ -2297,9 +2406,9 @@
       enable_monitor: true,
       site_monitor: info.origHref
     };
-    var pubHref = IS_LOCAL ? ('http://' + HOST + ':3005') : 'https://home.homelab.example.com';
+    var pubHref = IS_LOCAL ? ('http://' + HOST + ':3005') : PUBLIC_REMOTE_URL;
     var openUrl = IS_LOCAL ? (preset.local_url || info.liveHref || preset.remote_url) : (preset.remote_url || info.liveHref || preset.local_url);
-    var routeSummary = preset.remote_url ? shortHost(preset.remote_url) : (preset.local_url ? shortHost(preset.local_url) + ' (LAN)' : 'No URL');
+    var routeSummary = preset.remote_url ? shortHost(preset.remote_url) : (preset.local_url ? shortHost(preset.local_url) + ' (LAN)' : 'Internal · No Web UI');
 
     menu.innerHTML =
       '<div class="cv-ctx-head">' +
@@ -2320,15 +2429,21 @@
             '<span>🗑 Remove from Public Panel</span>' +
             '<span class="cv-ctx-sub">Hides from Public (keeps saved preset)</span>' +
           '</button>'
-        : '<button type="button" class="cv-ctx-item cv-ctx-item-primary" data-ctx="publish">' +
-            '<span>🌐 Add to Public Panel</span>' +
-            '<span class="cv-ctx-sub">Preset → ' + escapeHtml(preset.public_group || 'Services') + ' (no CPU/MEM/widgets)</span>' +
-          '</button>' +
+        : ((preset.local_url || preset.remote_url)
+            ? '<button type="button" class="cv-ctx-item cv-ctx-item-primary" data-ctx="publish">' +
+                '<span>🌐 Add to Public Panel</span>' +
+                '<span class="cv-ctx-sub">Preset → ' + escapeHtml(preset.public_group || 'Services') + ' (no CPU/MEM/widgets)</span>' +
+              '</button>'
+            : '') +
           '<button type="button" class="cv-ctx-item" data-ctx="edit">' +
             '<span>⚙️ Configure Public Preset…</span>' +
             '<span class="cv-ctx-sub">Edit section, LAN/HTTPS URL & description</span>' +
           '</button>') +
       '<div class="cv-ctx-sep"></div>' +
+      '<button type="button" class="cv-ctx-item" data-ctx="edit-admin">' +
+        '<span>🛠 Edit Admin Service…</span>' +
+        '<span class="cv-ctx-sub">URLs, section, icon, Docker monitor or widget</span>' +
+      '</button>' +
       (openUrl ? '<button type="button" class="cv-ctx-item" data-ctx="open"><span>↗ Open ' + escapeHtml(info.name) + '</span><span class="cv-ctx-sub">' + escapeHtml(openUrl) + '</span></button>' : '') +
       (onPublic ? '<button type="button" class="cv-ctx-item" data-ctx="open-public"><span>🌐 Open Public Panel</span></button>' : '') +
       (openUrl ? '<button type="button" class="cv-ctx-item" data-ctx="copy"><span>📋 Copy URL</span></button>' : '');
@@ -2360,6 +2475,7 @@
         if (act === 'open-public') { closeContextMenu(); window.open(pubHref, '_blank', 'noopener'); return; }
         if (act === 'copy') { closeContextMenu(); await copyToClipboard(openUrl); toast('Copied: ' + openUrl); return; }
         if (act === 'edit') { closeContextMenu(); openPresetModal(info.name, info); return; }
+        if (act === 'edit-admin') { closeContextMenu(); openAdminServiceModal({ name: info.name, fallback: info }); return; }
         if (act === 'publish') {
           btn.disabled = true;
           try { await quickPublishService(info.name); }
@@ -2439,7 +2555,7 @@
         '<label class="cv-field-label" for="cv-pm-desc">Public Description</label>' +
         '<input class="cv-input" id="cv-pm-desc" value="' + escapeHtml(p.description || '') + '" placeholder="Short visitor-friendly description" maxlength="180" />' +
         '<label class="cv-field-label" for="cv-pm-icon">Icon</label>' +
-        '<input class="cv-input" id="cv-pm-icon" value="' + escapeHtml(p.icon || '') + '" placeholder="immich.png or mdi-folder-network" maxlength="180" />' +
+        '<input class="cv-input" id="cv-pm-icon" value="' + escapeHtml(p.icon || '') + '" placeholder="sh-immich or mdi-folder-network" maxlength="180" />' +
         '<label class="cv-check-row"><input type="checkbox" id="cv-pm-mon-en"' + (p.enable_monitor ? ' checked' : '') + ' /> Show online/offline status dot (lightweight HTTP check only)</label>' +
         '<div id="cv-pm-mon-wrap" style="display:' + (p.enable_monitor ? 'block' : 'none') + '">' +
           '<label class="cv-field-label" for="cv-pm-mon-url">Status Monitor URL</label>' +
@@ -2551,7 +2667,7 @@
     try {
       var cat = await loadPublicCatalog(true);
       var services = (cat && cat.services) || [];
-      var pubHref = IS_LOCAL ? ('http://' + HOST + ':3005') : 'https://home.homelab.example.com';
+      var pubHref = IS_LOCAL ? ('http://' + HOST + ':3005') : PUBLIC_REMOTE_URL;
       var pubCount = services.filter(function (s) { return s.on_public; }).length;
 
       body.innerHTML =
@@ -2599,7 +2715,8 @@
         } else {
           html += avail.map(function (s) {
             var p = s.preset || {};
-            var route = p.remote_url ? shortHost(p.remote_url) : (shortHost(p.local_url || '') + ' (LAN)');
+            var hasUrl = !!(p.remote_url || p.local_url);
+            var route = p.remote_url ? shortHost(p.remote_url) : (p.local_url ? shortHost(p.local_url) + ' (LAN)' : 'Internal · No Web UI');
             return '<div class="cv-list-row">' +
               '<div class="cv-row-meta">' +
                 '<div class="cv-row-title">' + escapeHtml(s.name) + (s.has_custom ? ' <span class="cv-tag cv-tag-sleep">CUSTOM PRESET</span>' : '') + '</div>' +
@@ -2607,7 +2724,7 @@
               '</div>' +
               '<div class="cv-row-btns">' +
                 '<button type="button" class="cv-btn cv-btn-sm" data-pm-edit="' + escapeHtml(s.name) + '">⚙ Preset</button>' +
-                '<button type="button" class="cv-btn cv-btn-sm cv-btn-primary" data-pm-add="' + escapeHtml(s.name) + '">+ Add</button>' +
+                (hasUrl ? '<button type="button" class="cv-btn cv-btn-sm cv-btn-primary" data-pm-add="' + escapeHtml(s.name) + '">+ Add</button>' : '') +
               '</div></div>';
           }).join('');
         }
@@ -2698,21 +2815,570 @@
     window.addEventListener('resize', closeContextMenu, { passive: true });
   }
 
+  // ===== 9C. ADMIN DASHBOARD SERVICES MANAGER (ADD / EDIT / REMOVE + AUTO-DISCOVERY) =====
+  var adminServicesState = null;
+  var servicesBoardDirty = false;
+  var svcFilterQuery = '';
+  var svcFilterGroup = 'ALL';
+
+  async function loadAdminServices(force) {
+    if (adminServicesState && !force) return adminServicesState;
+    var st = await apiGet('/ctrl/api/services');
+    adminServicesState = st;
+    if (st && Array.isArray(st.dual_urls) && st.dual_urls.length) {
+      replaceDualUrlMap(st.dual_urls);
+    }
+    return st;
+  }
+
+  async function renderServicesTab(body) {
+    try {
+      var st = await loadAdminServices(true);
+      var services = (st && st.services) || [];
+      var groups = (st && st.groups) || [];
+      var containers = (st && st.containers) || [];
+      var unadded = containers.filter(function (c) {
+        return !c.already_on_dashboard && c.name !== 'homepage-admin' && c.name !== 'homepage-public';
+      });
+
+      var html =
+        '<div class="cv-slot-banner">' +
+          '<div><strong>' + services.length + ' Admin service' + (services.length === 1 ? '' : 's') + '</strong>' +
+          '<div style="font-size:11px;color:var(--cv-dim);margin-top:2px">' + unadded.length + ' unadded Docker container' + (unadded.length === 1 ? '' : 's') + ' detected · zero labels required</div></div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+            '<button type="button" class="cv-btn cv-btn-sm' + (servicesBoardDirty ? ' cv-btn-primary' : '') + '" id="cv-svc-reload">↻ Reload</button>' +
+            '<button type="button" class="cv-btn cv-btn-sm cv-btn-primary" id="cv-svc-add">＋ Add Service</button>' +
+          '</div>' +
+        '</div>' +
+        (servicesBoardDirty
+          ? '<div class="cv-warn-banner" style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+              '<span>Dashboard config updated on disk — reload page to see new/edited cards.</span>' +
+              '<button type="button" class="cv-btn cv-btn-sm cv-btn-primary" id="cv-svc-reload-now">↻ Reload Now</button>' +
+            '</div>'
+          : '');
+
+      if (unadded.length) {
+        html += '<div class="cv-section-h">Detected Containers Not on Dashboard (' + unadded.length + ')</div>' +
+          '<div class="cv-disc-grid">' +
+          unadded.map(function (c) {
+            var isUp = c.state === 'running';
+            var sub = c.suggested_port ? (':' + c.suggested_port + ' · ' + c.state) : (c.state + ' · no mapped port');
+            return '<div class="cv-disc-chip">' +
+              '<div class="cv-disc-meta">' +
+                '<div class="cv-disc-name"><span class="cv-dot ' + (isUp ? 'up' : 'stop') + '"></span>' + escapeHtml(c.suggested_name || c.name) + '</div>' +
+                '<div class="cv-disc-sub" title="' + escapeHtml(c.name) + '">' + escapeHtml(c.name) + ' · ' + escapeHtml(sub) + '</div>' +
+              '</div>' +
+              '<button type="button" class="cv-btn cv-btn-sm cv-btn-primary" data-add-cnt="' + escapeHtml(c.name) + '">+ Add</button>' +
+            '</div>';
+          }).join('') +
+          '</div>';
+      }
+
+      html +=
+        '<div class="cv-search-row">' +
+          '<input class="cv-input" id="cv-svc-search" value="' + escapeHtml(svcFilterQuery) + '" placeholder="Filter by name, URL, container or section…" />' +
+          '<select class="cv-select" id="cv-svc-grp" style="max-width:170px">' +
+            '<option value="ALL">All sections (' + groups.length + ')</option>' +
+            groups.map(function (g) {
+              return '<option value="' + escapeHtml(g.name) + '"' + (svcFilterGroup === g.name ? ' selected' : '') + '>' + escapeHtml(g.name) + ' (' + g.service_count + ')</option>';
+            }).join('') +
+          '</select>' +
+        '</div>' +
+        '<div id="cv-svc-list"></div>';
+
+      body.innerHTML = html;
+
+      document.getElementById('cv-svc-add').addEventListener('click', function () {
+        openAdminServiceModal({});
+      });
+      document.getElementById('cv-svc-reload').addEventListener('click', function () {
+        window.location.reload();
+      });
+      var rNow = document.getElementById('cv-svc-reload-now');
+      if (rNow) rNow.addEventListener('click', function () { window.location.reload(); });
+
+      body.querySelectorAll('[data-add-cnt]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          openAdminServiceModal({ presetContainer: b.getAttribute('data-add-cnt') });
+        });
+      });
+
+      function drawList() {
+        var listEl = document.getElementById('cv-svc-list');
+        if (!listEl) return;
+        var q = svcFilterQuery.trim().toLowerCase();
+        var filtered = services.filter(function (s) {
+          if (svcFilterGroup !== 'ALL' && s.group !== svcFilterGroup) return false;
+          if (!q) return true;
+          return (s.name || '').toLowerCase().includes(q) ||
+            (s.group || '').toLowerCase().includes(q) ||
+            (s.href || '').toLowerCase().includes(q) ||
+            (s.remote_url || '').toLowerCase().includes(q) ||
+            (s.container || '').toLowerCase().includes(q) ||
+            (s.description || '').toLowerCase().includes(q);
+        });
+        if (!filtered.length) {
+          listEl.innerHTML = '<div class="cv-row-sub" style="padding:8px 0">No matching services.</div>';
+          return;
+        }
+        var grouped = [];
+        var grpMap = Object.create(null);
+        filtered.forEach(function (s) {
+          if (!grpMap[s.group]) {
+            var gMeta = groups.find(function (g) { return g.name === s.group; });
+            grpMap[s.group] = { name: s.group, cols: gMeta ? gMeta.columns : 4, items: [] };
+            grouped.push(grpMap[s.group]);
+          }
+          grpMap[s.group].items.push(s);
+        });
+
+        listEl.innerHTML = grouped.map(function (grp) {
+          return '<div class="cv-svc-group-hdr"><span>' + escapeHtml(grp.name) + ' (' + grp.items.length + ')</span><span>' + grp.cols + ' COLS</span></div>' +
+            grp.items.map(function (s) {
+              var monTag = '';
+              if (s.monitor_kind === 'docker') {
+                var up = s.container_state === 'running';
+                monTag = '<span class="cv-tag ' + (up ? 'cv-tag-ok' : 'cv-tag-sleep') + '">🐳 ' + escapeHtml(s.container || '') + (s.container_state ? ' · ' + escapeHtml(s.container_state.toUpperCase()) : '') + '</span>';
+              } else if (s.monitor_kind === 'siteMonitor') {
+                monTag = '<span class="cv-tag">🌐 HTTP DOT</span>';
+              } else if (s.monitor_kind === 'ping') {
+                monTag = '<span class="cv-tag">📡 PING</span>';
+              }
+              return '<div class="cv-list-row">' +
+                '<div class="cv-row-meta">' +
+                  '<div class="cv-row-title">' + escapeHtml(s.name) + '</div>' +
+                  '<div class="cv-row-sub">' + (s.href ? (escapeHtml(shortHost(s.href)) + (s.remote_url ? ' ↔ ' + escapeHtml(shortHost(s.remote_url)) : '')) : 'Internal · No Web UI') + '</div>' +
+                  '<div class="cv-card-badges">' +
+                    monTag +
+                    (s.has_widget ? '<span class="cv-tag cv-tag-sleep">WIDGET</span>' : '') +
+                    (s.on_public ? '<span class="cv-tag cv-tag-ok">ON PUBLIC</span>' : '') +
+                  '</div>' +
+                '</div>' +
+                '<div class="cv-row-btns">' +
+                  '<button type="button" class="cv-btn cv-btn-sm" data-svc-edit="' + escapeHtml(s.name) + '">Edit</button>' +
+                  '<button type="button" class="cv-btn cv-btn-sm cv-btn-danger" data-svc-del="' + escapeHtml(s.name) + '">Delete</button>' +
+                '</div>' +
+              '</div>';
+            }).join('');
+        }).join('');
+
+        listEl.querySelectorAll('[data-svc-edit]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            openAdminServiceModal({ name: b.getAttribute('data-svc-edit') });
+          });
+        });
+        listEl.querySelectorAll('[data-svc-del]').forEach(function (b) {
+          b.addEventListener('click', async function () {
+            var sName = b.getAttribute('data-svc-del');
+            var sObj = services.find(function (x) { return x.name === sName; });
+            var alsoPub = false;
+            if (!confirm('Remove "' + sName + '" from Admin Dashboard?')) return;
+            if (sObj && sObj.on_public) {
+              alsoPub = confirm('"' + sName + '" is also published on the Public Panel. Remove it from the Public Panel too?');
+            }
+            b.disabled = true; b.textContent = '…';
+            try {
+              var res = await apiPost('/ctrl/api/services/delete', { name: sName, also_remove_public: alsoPub });
+              if (res.state) adminServicesState = res.state;
+              if (window.__cvClearDockerCache) window.__cvClearDockerCache();
+              publicCatalog = null;
+              servicesBoardDirty = true;
+              loadPublicCatalog(true);
+              toast(res.message || ('Removed ' + sName));
+              renderServicesTab(body);
+            } catch (err) {
+              toast(err.message, true);
+              b.disabled = false; b.textContent = 'Delete';
+            }
+          });
+        });
+      }
+
+      drawList();
+      document.getElementById('cv-svc-search').addEventListener('input', function (e) { svcFilterQuery = e.target.value; drawList(); });
+      document.getElementById('cv-svc-grp').addEventListener('change', function (e) { svcFilterGroup = e.target.value; drawList(); });
+    } catch (err) {
+      body.innerHTML = '<div style="color:var(--cv-red)">' + escapeHtml(err.message) + '</div>';
+    }
+  }
+
+  async function openAdminServiceModal(opts) {
+    opts = opts || {};
+    var bd = document.getElementById('cv-preset-modal-backdrop');
+    var modal = document.getElementById('cv-preset-modal');
+    if (!bd || !modal) return;
+
+    var st;
+    try { st = await loadAdminServices(true); }
+    catch (err) { toast(err.message, true); return; }
+
+    var existing = null;
+    if (opts.name) {
+      var targetLow = String(opts.name).trim().toLowerCase();
+      existing = (st.services || []).find(function (x) { return (x.name || '').toLowerCase() === targetLow; }) || null;
+    }
+
+    var isEdit = !!existing;
+    var defaultHost = (st && st.default_host_ip) || '192.168.1.100';
+    var defaultServer = (st && st.default_docker_server) || 'casavault';
+    var fb = opts.fallback || {};
+
+    var groups = (st.groups || []).map(function (g) { return g.name; });
+    if (!groups.length) groups = ['Media & Reading', 'Photos, Files & Search', 'Downloads & Arr Stack', 'Host, Cloud & Network', 'On-Demand Utilities'];
+    var groupColsMap = Object.create(null);
+    (st.groups || []).forEach(function (g) { groupColsMap[g.name] = g.columns || 4; });
+
+    var form = existing
+      ? JSON.parse(JSON.stringify(existing))
+      : {
+          name: fb.name || '',
+          group: groups[0] || 'Host, Cloud & Network',
+          icon: '',
+          href: fb.origHref || '',
+          remote_url: '',
+          description: fb.desc || '',
+          monitor_kind: 'docker',
+          server: defaultServer,
+          container: '',
+          site_monitor: '',
+          ping: '',
+          has_widget: false,
+          widget_yaml: ''
+        };
+
+    var containers = (st.containers || []).slice();
+    if (opts.presetContainer) {
+      var pc = containers.find(function (c) { return c.name === opts.presetContainer; });
+      if (pc) {
+        form.container = pc.name;
+        form.monitor_kind = 'docker';
+        form.server = defaultServer;
+        form.name = pc.suggested_name || pc.name;
+        form.icon = pc.suggested_icon || '';
+        form.href = pc.suggested_href || '';
+      } else {
+        form.container = opts.presetContainer;
+        form.monitor_kind = 'docker';
+        form.server = defaultServer;
+      }
+    }
+    var origName = existing ? existing.name : '';
+    var selGroupCols = groupColsMap[form.group] || 4;
+
+    var unaddedCnts = containers.filter(function (c) { return !c.already_on_dashboard; });
+    var usedCnts = containers.filter(function (c) { return c.already_on_dashboard; });
+
+    modal.innerHTML =
+      '<div class="cv-modal-head">' +
+        '<div class="cv-modal-title">' +
+          '<span>' + (isEdit ? ('EDIT SERVICE // ' + escapeHtml(existing.name)) : 'ADD SERVICE TO DASHBOARD') + '</span>' +
+          (existing && existing.on_public ? '<span class="cv-tag cv-tag-ok">ON PUBLIC</span>' : '') +
+        '</div>' +
+        '<button type="button" class="cv-btn cv-btn-sm" id="cv-as-close">✕</button>' +
+      '</div>' +
+      '<div class="cv-modal-body">' +
+        '<div id="cv-as-warn"></div>' +
+        '<label class="cv-field-label" for="cv-as-picker">Optional Container Picker (Auto-Fill from Docker)</label>' +
+        '<select class="cv-select" id="cv-as-picker">' +
+          '<option value="">— Manual / Non-Docker Service —</option>' +
+          (unaddedCnts.length
+            ? '<optgroup label="Not on Dashboard Yet">' +
+                unaddedCnts.map(function (c) {
+                  var ptxt = c.suggested_port ? (' :' + c.suggested_port) : '';
+                  return '<option value="' + escapeHtml(c.name) + '"' + (form.container === c.name ? ' selected' : '') + '>' + escapeHtml(c.name) + ' (' + escapeHtml(c.state) + ptxt + ')</option>';
+                }).join('') +
+              '</optgroup>'
+            : '') +
+          (usedCnts.length
+            ? '<optgroup label="Already on Dashboard">' +
+                usedCnts.map(function (c) {
+                  return '<option value="' + escapeHtml(c.name) + '"' + (form.container === c.name ? ' selected' : '') + '>' + escapeHtml(c.name) + ' → ' + escapeHtml(c.dashboard_service_name || '') + '</option>';
+                }).join('') +
+              '</optgroup>'
+            : '') +
+        '</select>' +
+        '<div class="cv-inline-grid">' +
+          '<div><label class="cv-field-label" for="cv-as-name">Display Name</label><input class="cv-input" id="cv-as-name" value="' + escapeHtml(form.name) + '" placeholder="Grafana" maxlength="80" /></div>' +
+          '<div><label class="cv-field-label" for="cv-as-icon">Icon</label><input class="cv-input" id="cv-as-icon" value="' + escapeHtml(form.icon) + '" placeholder="grafana.png or mdi-chart-line" maxlength="180" /></div>' +
+        '</div>' +
+        '<div class="cv-inline-grid">' +
+          '<div><label class="cv-field-label" for="cv-as-group">Dashboard Section</label>' +
+            '<select class="cv-select" id="cv-as-group">' +
+              groups.map(function (g) {
+                return '<option value="' + escapeHtml(g) + '"' + (g.toLowerCase() === String(form.group || '').toLowerCase() ? ' selected' : '') + '>' + escapeHtml(g) + '</option>';
+              }).join('') +
+              '<option value="__custom__">+ New custom section…</option>' +
+            '</select>' +
+          '</div>' +
+          '<div><label class="cv-field-label" for="cv-as-cols">Section Columns (1–6)</label>' +
+            '<select class="cv-select" id="cv-as-cols">' +
+              [1, 2, 3, 4, 5, 6].map(function (n) {
+                return '<option value="' + n + '"' + (n === selGroupCols ? ' selected' : '') + '>' + n + ' Columns</option>';
+              }).join('') +
+            '</select>' +
+          '</div>' +
+        '</div>' +
+        '<input class="cv-input" id="cv-as-group-custom" style="display:none" placeholder="Enter new section title (e.g. Monitoring & Analytics)" maxlength="80" />' +
+        '<label class="cv-field-label" for="cv-as-href">Primary / LAN URL (href · optional for Docker/Ping backends)</label>' +
+        '<input class="cv-input" id="cv-as-href" value="' + escapeHtml(form.href) + '" placeholder="http://' + escapeHtml(defaultHost) + ':3000 (leave blank for internal DB/cache)" />' +
+        '<label class="cv-field-label" for="cv-as-remote">Remote HTTPS URL (Optional · Reverse Proxy LAN↔HTTPS Switch)</label>' +
+        '<input class="cv-input" id="cv-as-remote" value="' + escapeHtml(form.remote_url || '') + '" placeholder="https://service.homelab.example.com (optional)" />' +
+        '<label class="cv-field-label" for="cv-as-desc">Description</label>' +
+        '<input class="cv-input" id="cv-as-desc" value="' + escapeHtml(form.description || '') + '" placeholder="Short card subtitle" maxlength="180" />' +
+        '<label class="cv-field-label">Status Dot &amp; Live Stats Source</label>' +
+        '<div class="cv-pill-bar" id="cv-as-mon-pills">' +
+          '<button type="button" class="cv-pill' + (form.monitor_kind === 'docker' ? ' active' : '') + '" data-mk="docker">🐳 Docker Stats + Dot</button>' +
+          '<button type="button" class="cv-pill' + (form.monitor_kind === 'siteMonitor' ? ' active' : '') + '" data-mk="siteMonitor">🌐 HTTP Monitor Dot</button>' +
+          '<button type="button" class="cv-pill' + (form.monitor_kind === 'ping' ? ' active' : '') + '" data-mk="ping">📡 Ping Host Dot</button>' +
+          '<button type="button" class="cv-pill' + (form.monitor_kind === 'none' ? ' active' : '') + '" data-mk="none">○ None</button>' +
+        '</div>' +
+        '<div id="cv-as-mon-docker" style="display:' + (form.monitor_kind === 'docker' ? 'block' : 'none') + '">' +
+          '<div class="cv-inline-grid">' +
+            '<div><label class="cv-field-label" for="cv-as-cnt">Container Name</label><input class="cv-input" id="cv-as-cnt" value="' + escapeHtml(form.container || '') + '" placeholder="exact container name" /></div>' +
+            '<div><label class="cv-field-label" for="cv-as-srv">Docker Server</label><input class="cv-input" id="cv-as-srv" value="' + escapeHtml(form.server || defaultServer) + '" placeholder="' + escapeHtml(defaultServer) + '" /></div>' +
+          '</div>' +
+        '</div>' +
+        '<div id="cv-as-mon-site" style="display:' + (form.monitor_kind === 'siteMonitor' ? 'block' : 'none') + '">' +
+          '<label class="cv-field-label" for="cv-as-sitemon">HTTP Status Monitor URL</label>' +
+          '<input class="cv-input" id="cv-as-sitemon" value="' + escapeHtml(form.site_monitor || form.href || '') + '" placeholder="http://' + escapeHtml(defaultHost) + ':3000/api/health" />' +
+        '</div>' +
+        '<div id="cv-as-mon-ping" style="display:' + (form.monitor_kind === 'ping' ? 'block' : 'none') + '">' +
+          '<label class="cv-field-label" for="cv-as-ping">Ping Host / IP</label>' +
+          '<input class="cv-input" id="cv-as-ping" value="' + escapeHtml(form.ping || '') + '" placeholder="192.168.1.x" />' +
+        '</div>' +
+        '<details class="cv-details"' + (form.has_widget ? ' open' : '') + '>' +
+          '<summary>Optional Homepage Widget (YAML / JSON)</summary>' +
+          '<div style="font-size:11px;color:var(--cv-dim);margin:6px 0">Paste a Homepage <code>widget:</code> block (without the outer <code>widget:</code> line). Existing secrets or <code>customapi</code> work immediately; brand-new <code>{{HOMEPAGE_VAR_*}}</code> vars require adding them to <code>admin.env</code> + recreating <code>homepage-admin</code>.</div>' +
+          '<div class="cv-pill-bar">' +
+            '<button type="button" class="cv-pill" id="cv-as-tpl-key">+ Template: API Key</button>' +
+            '<button type="button" class="cv-pill" id="cv-as-tpl-custom">+ Template: CustomAPI</button>' +
+            '<button type="button" class="cv-pill" id="cv-as-tpl-clr">Clear Widget</button>' +
+          '</div>' +
+          '<textarea class="cv-textarea" id="cv-as-widget" placeholder="type: sonarr&#10;url: http://' + escapeHtml(defaultHost) + ':8989&#10;key: &quot;{{HOMEPAGE_VAR_KEY}}&quot;">' + escapeHtml(form.widget_yaml || '') + '</textarea>' +
+        '</details>' +
+      '</div>' +
+      '<div class="cv-modal-foot">' +
+        (isEdit
+          ? '<button type="button" class="cv-btn cv-btn-danger" id="cv-as-del">🗑 Delete</button>'
+          : '') +
+        '<div style="display:flex;gap:8px;margin-left:auto;flex-wrap:wrap">' +
+          '<button type="button" class="cv-btn" id="cv-as-cancel">Cancel</button>' +
+          '<button type="button" class="cv-btn" id="cv-as-save-stay">Save (Stay Open)</button>' +
+          '<button type="button" class="cv-btn cv-btn-primary" id="cv-as-save-reload">💾 Save &amp; Reload</button>' +
+        '</div>' +
+      '</div>';
+
+    bd.classList.add('open');
+
+    var curMonitor = form.monitor_kind || 'docker';
+    function setMonitorKind(mk) {
+      curMonitor = mk;
+      modal.querySelectorAll('#cv-as-mon-pills [data-mk]').forEach(function (p) {
+        p.classList.toggle('active', p.getAttribute('data-mk') === mk);
+      });
+      document.getElementById('cv-as-mon-docker').style.display = mk === 'docker' ? 'block' : 'none';
+      document.getElementById('cv-as-mon-site').style.display = mk === 'siteMonitor' ? 'block' : 'none';
+      document.getElementById('cv-as-mon-ping').style.display = mk === 'ping' ? 'block' : 'none';
+    }
+    modal.querySelectorAll('#cv-as-mon-pills [data-mk]').forEach(function (p) {
+      p.addEventListener('click', function () { setMonitorKind(p.getAttribute('data-mk')); });
+    });
+
+    var grpSel = document.getElementById('cv-as-group');
+    var grpCustom = document.getElementById('cv-as-group-custom');
+    var colSel = document.getElementById('cv-as-cols');
+    grpSel.addEventListener('change', function () {
+      var v = grpSel.value;
+      grpCustom.style.display = v === '__custom__' ? 'block' : 'none';
+      if (v === '__custom__') {
+        grpCustom.focus();
+      } else if (groupColsMap[v]) {
+        colSel.value = String(groupColsMap[v]);
+      }
+    });
+
+    async function applyContainerSelection(cName) {
+      if (!cName) {
+        document.getElementById('cv-as-cnt').value = '';
+        return;
+      }
+      setMonitorKind('docker');
+      document.getElementById('cv-as-cnt').value = cName;
+      if (!document.getElementById('cv-as-srv').value.trim()) {
+        document.getElementById('cv-as-srv').value = defaultServer;
+      }
+      var match = containers.find(function (c) { return c.name === cName; });
+      var nameIn = document.getElementById('cv-as-name');
+      var iconIn = document.getElementById('cv-as-icon');
+      var hrefIn = document.getElementById('cv-as-href');
+      var hrefIsBlankOrStub = !hrefIn.value.trim();
+      if (match) {
+        if (!nameIn.value.trim() || !isEdit) nameIn.value = match.suggested_name || cName;
+        if (!iconIn.value.trim() || !isEdit) iconIn.value = match.suggested_icon || '';
+        if (match.suggested_href && (hrefIsBlankOrStub || !isEdit)) hrefIn.value = match.suggested_href;
+      }
+      // If container was stopped and had no running Ports, inspect HostConfig.PortBindings over Docker socket
+      if (!match || !match.suggested_href) {
+        try {
+          var det = await apiGet('/ctrl/api/services/container-info?name=' + encodeURIComponent(cName));
+          if (det) {
+            if ((!nameIn.value.trim() || !isEdit) && det.suggested_name) nameIn.value = det.suggested_name;
+            if ((!iconIn.value.trim() || !isEdit) && det.suggested_icon) iconIn.value = det.suggested_icon;
+            if (det.suggested_href && (hrefIsBlankOrStub || !isEdit)) hrefIn.value = det.suggested_href;
+          }
+        } catch (_) {}
+      }
+    }
+
+    document.getElementById('cv-as-picker').addEventListener('change', function (e) {
+      applyContainerSelection(e.target.value);
+    });
+    if (opts.presetContainer && !form.href) {
+      applyContainerSelection(opts.presetContainer);
+    }
+
+    document.getElementById('cv-as-tpl-key').addEventListener('click', function () {
+      var u = document.getElementById('cv-as-href').value.trim() || ('http://' + defaultHost + ':8080');
+      document.getElementById('cv-as-widget').value = 'type: radarr\nurl: ' + u + '\nkey: "{{HOMEPAGE_VAR_MY_API_KEY}}"';
+    });
+    document.getElementById('cv-as-tpl-custom').addEventListener('click', function () {
+      var u = document.getElementById('cv-as-href').value.trim() || ('http://' + defaultHost + ':8080/api/stats');
+      document.getElementById('cv-as-widget').value = 'type: customapi\nurl: ' + u + '\nmappings:\n  - field: status\n    label: Status';
+    });
+    document.getElementById('cv-as-tpl-clr').addEventListener('click', function () {
+      document.getElementById('cv-as-widget').value = '';
+    });
+
+    document.getElementById('cv-as-close').addEventListener('click', closePresetModal);
+    document.getElementById('cv-as-cancel').addEventListener('click', closePresetModal);
+
+    async function doSave(shouldReload) {
+      var gVal = grpSel.value === '__custom__' ? grpCustom.value.trim() : grpSel.value;
+      var payload = {
+        original_name: origName,
+        name: document.getElementById('cv-as-name').value.trim(),
+        group: gVal,
+        group_columns: Number(colSel.value) || 4,
+        icon: document.getElementById('cv-as-icon').value.trim(),
+        href: document.getElementById('cv-as-href').value.trim(),
+        remote_url: document.getElementById('cv-as-remote').value.trim(),
+        description: document.getElementById('cv-as-desc').value.trim(),
+        monitor_kind: curMonitor,
+        server: document.getElementById('cv-as-srv').value.trim(),
+        container: document.getElementById('cv-as-cnt').value.trim(),
+        site_monitor: document.getElementById('cv-as-sitemon').value.trim(),
+        ping: document.getElementById('cv-as-ping').value.trim(),
+        widget_yaml: document.getElementById('cv-as-widget').value.trim()
+      };
+      var b1 = document.getElementById('cv-as-save-reload');
+      var b2 = document.getElementById('cv-as-save-stay');
+      b1.disabled = true; b2.disabled = true;
+      try {
+        var res = await apiPost('/ctrl/api/services/save', payload);
+        if (res.state) {
+          adminServicesState = res.state;
+          if (Array.isArray(res.state.dual_urls) && res.state.dual_urls.length) {
+            replaceDualUrlMap(res.state.dual_urls);
+          }
+        }
+        if (window.__cvClearDockerCache) window.__cvClearDockerCache();
+        publicCatalog = null;
+        servicesBoardDirty = true;
+        loadPublicCatalog(true);
+        toast(res.message || 'Service saved');
+
+        if (res.missing_env_vars && res.missing_env_vars.length) {
+          document.getElementById('cv-as-warn').innerHTML =
+            '<div class="cv-warn-banner"><strong>Action needed for Widget:</strong> Add ' +
+            res.missing_env_vars.map(function (v) { return '<code>' + escapeHtml(v) + '</code>'; }).join(', ') +
+            ' to <code>admin.env</code> and recreate <code>homepage-admin</code> once, then <button type="button" class="cv-btn cv-btn-sm cv-btn-primary" id="cv-as-warn-rel" style="margin-left:6px">↻ Reload Page</button></div>';
+          var wr = document.getElementById('cv-as-warn-rel');
+          if (wr) wr.addEventListener('click', function () { window.location.reload(); });
+          b1.disabled = false; b2.disabled = false;
+          origName = payload.name;
+          var dr = document.getElementById('cv-drawer');
+          if (dr && dr.classList.contains('open') && currentTab === 'services') {
+            renderDrawerTab('services');
+          }
+          return;
+        }
+        if (shouldReload) {
+          window.location.reload();
+          return;
+        }
+        closePresetModal();
+        var dr2 = document.getElementById('cv-drawer');
+        if (dr2 && dr2.classList.contains('open') && currentTab === 'services') {
+          renderDrawerTab('services');
+        }
+      } catch (err) {
+        toast(err.message, true);
+        b1.disabled = false; b2.disabled = false;
+      }
+    }
+
+    document.getElementById('cv-as-save-reload').addEventListener('click', function () { doSave(true); });
+    document.getElementById('cv-as-save-stay').addEventListener('click', function () { doSave(false); });
+
+    var delBtn = document.getElementById('cv-as-del');
+    if (delBtn) {
+      delBtn.addEventListener('click', async function () {
+        if (!confirm('Remove "' + origName + '" from Admin Dashboard?')) return;
+        var alsoPub = existing && existing.on_public
+          ? confirm('"' + origName + '" is also published on the Public Panel. Remove it from the Public Panel too?')
+          : false;
+        delBtn.disabled = true;
+        try {
+          var res = await apiPost('/ctrl/api/services/delete', { name: origName, also_remove_public: alsoPub });
+          if (res.state) adminServicesState = res.state;
+          if (window.__cvClearDockerCache) window.__cvClearDockerCache();
+          publicCatalog = null;
+          servicesBoardDirty = true;
+          toast(res.message || ('Removed ' + origName));
+          window.location.reload();
+        } catch (err) {
+          toast(err.message, true);
+          delBtn.disabled = false;
+        }
+      });
+    }
+  }
+
   // ===== 10. BOOT =====
+  function attachScopedObserver(container) {
+    var obs = new MutationObserver(function () {
+      var host = tagServicesHost() || document.getElementById('layout-groups') || document.getElementById('services');
+      if (host && obs._cvTarget !== host) {
+        obs.disconnect();
+        obs._cvTarget = host;
+        obs.observe(host, { childList: true, subtree: true });
+      }
+      scheduleDomSync();
+    });
+    var host = tagServicesHost() || document.getElementById('layout-groups') || document.getElementById('services');
+    if (host) {
+      obs._cvTarget = host;
+      obs.observe(host, { childList: true, subtree: true });
+    } else if (container) {
+      obs._cvTarget = container;
+      // Shallow watch only until #layout-groups/#services mounts (avoids observing clock/telemetry updates)
+      obs.observe(container, { childList: true, subtree: false });
+    }
+  }
+
   function boot() {
     var ready = function () {
+      ensureFontLoaded('mono');
+      ensureFontLoaded('inter');
       buildShell();
       loadAppearance();
       loadPublicCatalog(false);
       initServiceContextMenu();
       rewriteLinksAndStats();
-      updateClock();
-      setInterval(updateClock, 1000);
+      startClock();
       loadWeather(false);
       startPullLoop();
-      // Coalesced childList observer only (no noisy global attribute observer!)
-      var target = document.querySelector('#inner_wrapper > .container') || document.body;
-      new MutationObserver(scheduleDomSync).observe(target, { childList: true, subtree: true });
+      attachScopedObserver(document.querySelector('#inner_wrapper > .container') || document.body);
     };
     if (document.querySelector('#inner_wrapper > .container')) ready();
     else setTimeout(ready, 120);

@@ -667,6 +667,10 @@ func (m *PublicCatalogManager) buildCatalogLocked() (CatalogResponse, error) {
 func (m *PublicCatalogManager) resolveDefaultPreset(as yamlServiceRecord, adminGroup string, urlByName, urlByLocal map[string]DualURLPair) PublicServicePreset {
 	key := strings.ToLower(as.Name)
 	pubGroup := mapAdminGroupToPublic(adminGroup)
+	siteMon := as.SiteMonitor
+	if siteMon == "" {
+		siteMon = as.Href
+	}
 	p := PublicServicePreset{
 		Name:          as.Name,
 		PublicGroup:   pubGroup,
@@ -674,8 +678,8 @@ func (m *PublicCatalogManager) resolveDefaultPreset(as yamlServiceRecord, adminG
 		LocalURL:      as.Href,
 		RemoteURL:     "",
 		Description:   as.Description,
-		SiteMonitor:   as.Href,
-		EnableMonitor: isHTTPURL(as.Href),
+		SiteMonitor:   siteMon,
+		EnableMonitor: isHTTPURL(siteMon),
 	}
 	if strings.Contains(strings.ToLower(as.Href), ".homelab.example.com") {
 		p.RemoteURL = as.Href
@@ -889,6 +893,22 @@ func (m *PublicCatalogManager) collectDualURLsLocked(onlyPublic bool) []DualURLP
 	return out
 }
 
+func (m *PublicCatalogManager) writeURLsJSONLocked(cfg urlsConfigFile) error {
+	if m.urlsJSONPath == "" {
+		return nil
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := m.urlsJSONPath + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0644); err != nil {
+		return err
+	}
+	_ = os.Chown(tmp, 1000, 100)
+	return os.Rename(tmp, m.urlsJSONPath)
+}
+
 func (m *PublicCatalogManager) updateURLsJSONLocked(name string, onPublic bool, localURL, remoteURL string) error {
 	if m.urlsJSONPath == "" {
 		return nil
@@ -916,16 +936,109 @@ func (m *PublicCatalogManager) updateURLsJSONLocked(name string, onPublic bool, 
 			Remote: remoteURL,
 		})
 	}
-	b, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
+	return m.writeURLsJSONLocked(cfg)
+}
+
+// SyncAdminServiceURL upserts or clears the dual LAN <-> Remote HTTPS pair for an Admin service in urls.json
+// and syncs Public custom.js if needed.
+func (m *PublicCatalogManager) SyncAdminServiceURL(origName, newName, localURL, remoteURL string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.urlsJSONPath == "" {
+		return nil
+	}
+	cfg := readURLsJSON(m.urlsJSONPath)
+	origName = strings.TrimSpace(origName)
+	newName = strings.TrimSpace(newName)
+	localURL = strings.TrimSpace(localURL)
+	remoteURL = strings.TrimSpace(remoteURL)
+
+	hasValidPair := localURL != "" && remoteURL != "" && normalizeURLKey(localURL) != normalizeURLKey(remoteURL)
+
+	onPublic := false
+	if pubGroups, err := parseServicesYAML(m.publicServicesPath); err == nil {
+		for _, g := range pubGroups {
+			for _, s := range g.Services {
+				if (newName != "" && strings.EqualFold(s.Name, newName)) || (origName != "" && strings.EqualFold(s.Name, origName)) {
+					onPublic = true
+					break
+				}
+			}
+		}
+	}
+
+	next := make([]DualURLPair, 0, len(cfg.DualURLServices)+1)
+	found := false
+	for _, item := range cfg.DualURLServices {
+		matches := (newName != "" && strings.EqualFold(item.Name, newName)) || (origName != "" && strings.EqualFold(item.Name, origName))
+		if !matches {
+			next = append(next, item)
+			continue
+		}
+		if hasValidPair && !found {
+			found = true
+			pub := item.Public || onPublic
+			next = append(next, DualURLPair{
+				Name:   newName,
+				Public: pub,
+				Local:  localURL,
+				Remote: remoteURL,
+			})
+		}
+	}
+	if hasValidPair && !found {
+		next = append(next, DualURLPair{
+			Name:   newName,
+			Public: onPublic,
+			Local:  localURL,
+			Remote: remoteURL,
+		})
+	}
+	cfg.DualURLServices = next
+
+	if err := m.writeURLsJSONLocked(cfg); err != nil {
 		return err
 	}
-	tmp := m.urlsJSONPath + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0644); err != nil {
+	_ = m.syncPublicCustomJSLocked()
+	return nil
+}
+
+// CleanupAdminServiceURL removes a deleted Admin service's urls.json pair unless it still exists on Public.
+func (m *PublicCatalogManager) CleanupAdminServiceURL(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	name = strings.TrimSpace(name)
+	if name == "" || m.urlsJSONPath == "" {
+		return nil
+	}
+	if pubGroups, err := parseServicesYAML(m.publicServicesPath); err == nil {
+		for _, g := range pubGroups {
+			for _, s := range g.Services {
+				if strings.EqualFold(s.Name, name) {
+					return nil
+				}
+			}
+		}
+	}
+	cfg := readURLsJSON(m.urlsJSONPath)
+	next := make([]DualURLPair, 0, len(cfg.DualURLServices))
+	changed := false
+	for _, item := range cfg.DualURLServices {
+		if strings.EqualFold(item.Name, name) {
+			changed = true
+			continue
+		}
+		next = append(next, item)
+	}
+	if !changed {
+		return nil
+	}
+	cfg.DualURLServices = next
+	if err := m.writeURLsJSONLocked(cfg); err != nil {
 		return err
 	}
-	_ = os.Chown(tmp, 1000, 100)
-	return os.Rename(tmp, m.urlsJSONPath)
+	_ = m.syncPublicCustomJSLocked()
+	return nil
 }
 
 func (m *PublicCatalogManager) syncPublicCustomJSLocked() error {
