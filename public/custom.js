@@ -6,7 +6,9 @@
 
   var HOST = window.location.hostname;
   var IS_LOCAL = /^(192\.168\.|10\.|100\.|127\.|localhost$)/i.test(HOST);
-  var CTRL_BASE = IS_LOCAL ? ('http://' + HOST + ':3006') : 'https://admin.homelab.example.com';
+  var ADMIN_REMOTE_PRIMARY = 'https://admin.homelab.example.com';
+  var ADMIN_REMOTE_FALLBACK = 'https://dashboard.homelab.example.com';
+  var CTRL_BASE = IS_LOCAL ? ('http://' + HOST + ':3006') : ADMIN_REMOTE_PRIMARY;
 
   var DUAL_URL_MAP = [
     { local: 'http://192.168.1.100:8097', remote: 'https://jellyfin.homelab.example.com' },
@@ -44,6 +46,37 @@
     mono:    "'JetBrains Mono', ui-monospace, monospace",
     system:  "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
   };
+
+  var FONT_URLS = {
+    inter:   'https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;400;500;600;700&display=swap',
+    space:   'https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap',
+    jakarta: 'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap',
+    outfit:  'https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap',
+    mono:    'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap'
+  };
+  var loadedFonts = Object.create(null);
+  function ensureFontLoaded(fontKey) {
+    var url = FONT_URLS[fontKey];
+    if (!url || loadedFonts[fontKey]) return;
+    loadedFonts[fontKey] = true;
+    if (!document.getElementById('cv-font-preconnect')) {
+      var pc1 = document.createElement('link');
+      pc1.id = 'cv-font-preconnect';
+      pc1.rel = 'preconnect';
+      pc1.href = 'https://fonts.googleapis.com';
+      document.head.appendChild(pc1);
+      var pc2 = document.createElement('link');
+      pc2.rel = 'preconnect';
+      pc2.href = 'https://fonts.gstatic.com';
+      pc2.crossOrigin = 'anonymous';
+      document.head.appendChild(pc2);
+    }
+    var l = document.createElement('link');
+    l.id = 'cv-font-' + fontKey;
+    l.rel = 'stylesheet';
+    l.href = url;
+    document.head.appendChild(l);
+  }
 
   function normUrl(u) { return (u || '').replace(/\/+$/, '').toLowerCase(); }
   function resolveMediaUrl(u) { if (!u) return ''; return u.startsWith('/ctrl/') ? (CTRL_BASE + u) : u; }
@@ -259,11 +292,15 @@
   document.addEventListener('visibilitychange', function () {
     var vid = document.querySelector('#cv-wallpaper-root video');
     if (document.visibilityState === 'visible') {
+      document.documentElement.classList.remove('cv-tab-hidden');
+      startClock();
       if (activeCanvasMode && !canvasAnimId && activeCanvasMode.motion !== 'static') {
         startCanvasPreset(activeCanvasMode.canvas, activeCanvasMode.preset, activeCanvasMode.isDark, activeCanvasMode.motion);
       }
       if (vid) vid.play().catch(function () {});
     } else {
+      document.documentElement.classList.add('cv-tab-hidden');
+      stopClock();
       stopCanvasAnim();
       if (vid) vid.pause();
     }
@@ -328,6 +365,7 @@
     var cardRad = Math.min(24, Math.max(8, slot.card_radius || 16));
 
     r.setProperty('--cv-font', FONT_STACKS[slot.font_family] || FONT_STACKS.inter);
+    ensureFontLoaded(slot.font_family || 'inter');
     r.setProperty('--cv-radius', cardRad + 'px');
     r.setProperty('--cv-accent', pal.accent || (isDark ? '#8b6cff' : '#6344f5'));
     r.setProperty('--cv-accent2', pal.accent2 || (isDark ? '#38e8cb' : '#0a9d84'));
@@ -432,11 +470,23 @@
       try { await fetchWeatherFor(FALLBACK_LOC.lat, FALLBACK_LOC.lon, FALLBACK_LOC.label); } catch (__) {}
     }
   }
+  var clockTimer = null;
   function updateClock() {
     var now = new Date();
     var t = document.getElementById('cv-pub-time'), d = document.getElementById('cv-pub-date');
     if (t) t.textContent = now.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     if (d) d.textContent = now.toLocaleDateString([], { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+  }
+  function startClock() {
+    updateClock();
+    if (!clockTimer) {
+      clockTimer = setInterval(function () {
+        if (document.visibilityState === 'visible') updateClock();
+      }, 1000);
+    }
+  }
+  function stopClock() {
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
   }
 
   // ===== PUBLIC LOCAL APPEARANCE & THEMING DRAWER (SEPARATE DARK & LIGHT!) =====
@@ -572,7 +622,7 @@
   function buildHeader() {
     if (document.getElementById('cv-pub-shell')) return;
     var container = document.querySelector('#inner_wrapper > .container') || document.querySelector('#inner_wrapper') || document.body;
-    var adminHref = IS_LOCAL ? ('http://' + HOST + ':3006') : 'https://admin.homelab.example.com';
+    var adminHref = IS_LOCAL ? ('http://' + HOST + ':3006') : ADMIN_REMOTE_PRIMARY;
     var shell = document.createElement('div');
     shell.id = 'cv-pub-shell';
     shell.innerHTML =
@@ -611,16 +661,39 @@
     bd.addEventListener('click', closePubDrawer);
   }
 
+  function attachScopedObserver(container) {
+    var obs = new MutationObserver(function () {
+      var host = document.getElementById('layout-groups') || document.getElementById('services');
+      if (host && obs._cvTarget !== host) {
+        obs.disconnect();
+        obs._cvTarget = host;
+        obs.observe(host, { childList: true, subtree: true });
+      }
+      scheduleLinks();
+    });
+    var host = document.getElementById('layout-groups') || document.getElementById('services');
+    if (host) {
+      obs._cvTarget = host;
+      obs.observe(host, { childList: true, subtree: true });
+    } else if (container) {
+      obs._cvTarget = container;
+      obs.observe(container, { childList: true, subtree: false });
+    }
+  }
+
   function boot() {
     var ready = function () {
+      ensureFontLoaded('mono');
+      ensureFontLoaded('inter');
+      if (document.visibilityState !== 'visible') document.documentElement.classList.add('cv-tab-hidden');
       buildHeader();
       applyPublicTheme(getTheme());
       rewriteLinks();
-      updateClock();
-      setInterval(updateClock, 1000);
+      startClock();
       loadWeather(false);
-      fetch(CTRL_BASE + '/ctrl/public/appearance').then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
-        if (d) {
+      (function syncPublicAppearance() {
+        var applySynced = function (d) {
+          if (!d) return;
           if (Array.isArray(d.urls)) {
             DUAL_URL_MAP = d.urls.filter(function (x) { return x && x.local && x.remote; });
             rewriteLinks();
@@ -629,10 +702,23 @@
             window.__cvPublicAppearance = d;
             applyPublicTheme(getTheme());
           }
-        }
-      }).catch(function () {});
-      var target = document.querySelector('#inner_wrapper > .container') || document.body;
-      new MutationObserver(scheduleLinks).observe(target, { childList: true, subtree: true });
+        };
+        var fetchFrom = function (base) {
+          return fetch(base + '/ctrl/public/appearance').then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          });
+        };
+        fetchFrom(CTRL_BASE).then(applySynced).catch(function () {
+          if (!IS_LOCAL && CTRL_BASE !== ADMIN_REMOTE_FALLBACK) {
+            fetchFrom(ADMIN_REMOTE_FALLBACK).then(function (d) {
+              CTRL_BASE = ADMIN_REMOTE_FALLBACK;
+              applySynced(d);
+            }).catch(function () {});
+          }
+        });
+      })();
+      attachScopedObserver(document.querySelector('#inner_wrapper > .container') || document.body);
     };
     if (document.querySelector('#inner_wrapper > .container')) ready();
     else setTimeout(ready, 120);
