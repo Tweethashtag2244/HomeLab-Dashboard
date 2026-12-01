@@ -310,13 +310,27 @@ func TestRealStackCatalogAllServices(t *testing.T) {
 	}
 
 	onPub := 0
+	depCount := 0
 	for _, s := range cat.Services {
 		if s.OnPublic {
 			onPub++
 		}
+		if s.AdminGroup == "Dependencies & Backends" {
+			depCount++
+			if !s.HasInsights || s.OnPublic {
+				t.Fatalf("dependency %q expected HasInsights=true and OnPublic=false: %+v", s.Name, s)
+			}
+			continue
+		}
 		if s.Preset.PublicGroup == "" || (s.Preset.LocalURL == "" && s.Preset.RemoteURL == "") {
 			t.Fatalf("service %q missing valid preset: %+v", s.Name, s.Preset)
 		}
+	}
+	if depCount != 4 {
+		t.Fatalf("expected 4 services in Dependencies & Backends, got %d", depCount)
+	}
+	if _, _, err := mgr.Publish(PublicServicePreset{Name: "Immich Postgres"}, true); err == nil {
+		t.Fatalf("expected 1-click publish of headless dependency without URL to be rejected")
 	}
 	if onPub != 7 {
 		t.Fatalf("expected 7 services initially on public, got %d", onPub)

@@ -3,7 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"math"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,22 +174,45 @@ type TelemetryCollector struct {
 	diskstatsPath string
 	smartRunner   func(ctx context.Context, devPath string, checkStandby bool) smartCacheEntry
 
-	tsCache      TailscaleInfo
-	tsCachedAt   time.Time
+	prevCPUIdle  uint64
+	prevCPUTotal uint64
+	prevRAPLUJ   uint64
+	prevRAPLOk   bool
+	prevSampleAt time.Time
 
-	vpnCache     VPNInfo
-	vpnCachedAt  time.Time
+	tsCache    TailscaleInfo
+	tsCachedAt time.Time
+	tsSockPath string
+	tsHTTP     *http.Client
+
+	gluetunPID            int
+	gluetunProcRootPrefix string
+	vpnCache              VPNInfo
+	vpnCachedAt           time.Time
 }
 
 func NewTelemetryCollector(docker *DockerClient) *TelemetryCollector {
+	tsSock := "/var/run/tailscale/tailscaled.sock"
+	tsTr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", tsSock)
+		},
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	}
 	tc := &TelemetryCollector{
-		docker:        docker,
-		smartCache:    make(map[string]smartCacheEntry),
-		lastTemps:     make(map[string]int),
-		lastTempsPath: "/var/lib/casavault-home/last-drive-temps.json",
-		ioStates:      make(map[string]driveIOState),
-		ioStatesPath:  "/var/lib/casavault-home/drive-io-state.json",
-		diskstatsPath: "/proc/diskstats",
+		docker:                docker,
+		smartCache:            make(map[string]smartCacheEntry),
+		lastTemps:             make(map[string]int),
+		lastTempsPath:         "/var/lib/casavault-home/last-drive-temps.json",
+		ioStates:              make(map[string]driveIOState),
+		ioStatesPath:          "/var/lib/casavault-home/drive-io-state.json",
+		diskstatsPath:         "/proc/diskstats",
+		tsSockPath:            tsSock,
+		tsHTTP:                &http.Client{Transport: tsTr, Timeout: 3 * time.Second},
+		gluetunProcRootPrefix: "/proc",
 	}
 	if b, err := os.ReadFile(tc.lastTempsPath); err == nil {
 		_ = json.Unmarshal(b, &tc.lastTemps)
@@ -196,37 +223,7 @@ func NewTelemetryCollector(docker *DockerClient) *TelemetryCollector {
 	return tc
 }
 
-// Collect is strictly pull-only: zero background timers, called only when an active Admin tab queries it.
-func (tc *TelemetryCollector) Collect(ctx context.Context) TelemetrySnapshot {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-
-	if tc.lastSnap != nil && time.Since(tc.lastSnapAt) < 1500*time.Millisecond {
-		return *tc.lastSnap
-	}
-
-	host, _ := os.Hostname()
-	snap := TelemetrySnapshot{
-		Timestamp: time.Now().Unix(),
-		Hostname:  host,
-		UptimeSec: readUptimeSec(),
-	}
-
-	// Sample CPU + Intel RAPL simultaneously across one 220ms window
-	idle1, total1 := readCPUStat()
-	e1, okE1 := readRAPLEnergyUJ()
-	t1 := time.Now()
-
-	select {
-	case <-time.After(220 * time.Millisecond):
-	case <-ctx.Done():
-	}
-
-	idle2, total2 := readCPUStat()
-	e2, okE2 := readRAPLEnergyUJ()
-	dt := time.Since(t1).Seconds()
-
-	var cpuPct float64
+func computeCPUAndRAPL(idle1, total1, e1 uint64, okE1 bool, idle2, total2, e2 uint64, okE2 bool, dt float64) (cpuPct, watts float64, powerAvail bool) {
 	if total2 > total1 {
 		dTotal := float64(total2 - total1)
 		dIdle := float64(idle2 - idle1)
@@ -238,18 +235,6 @@ func (tc *TelemetryCollector) Collect(ctx context.Context) TelemetrySnapshot {
 			cpuPct = 100
 		}
 	}
-
-	l1, l5, l15 := readLoadAvg()
-	cpuTemp, nvmeTemp := readHwmonTemps()
-
-	snap.CPU = CPUTelemetry{
-		Percent:   round1(cpuPct),
-		Load1:     l1,
-		Load5:     l5,
-		Load15:    l15,
-		TempC:     cpuTemp,
-		NVMeTempC: nvmeTemp,
-	}
 	if okE1 && okE2 && dt > 0 {
 		var diff uint64
 		if e2 >= e1 {
@@ -257,11 +242,81 @@ func (tc *TelemetryCollector) Collect(ctx context.Context) TelemetrySnapshot {
 		} else if maxE, okM := readRAPLMaxUJ(); okM && maxE > e1 {
 			diff = (maxE - e1) + e2
 		}
-		watts := (float64(diff) / 1e6) / dt
-		if watts >= 0 && watts < 250 {
-			snap.CPU.PowerWatts = round1(watts)
-			snap.CPU.PowerAvail = true
+		w := (float64(diff) / 1e6) / dt
+		if w >= 0 && w < 250 {
+			watts = round1(w)
+			powerAvail = true
 		}
+	}
+	return cpuPct, watts, powerAvail
+}
+
+// Collect is strictly pull-only: zero background timers, called only when an active Admin tab queries it.
+func (tc *TelemetryCollector) Collect(ctx context.Context) TelemetrySnapshot {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+
+	if tc.lastSnap != nil && time.Since(tc.lastSnapAt) < 1500*time.Millisecond {
+		return *tc.lastSnap
+	}
+
+	now := time.Now()
+	host, _ := os.Hostname()
+	snap := TelemetrySnapshot{
+		Timestamp: now.Unix(),
+		Hostname:  host,
+		UptimeSec: readUptimeSec(),
+	}
+
+	idleNow, totalNow := readCPUStat()
+	eNow, okENow := readRAPLEnergyUJ()
+
+	var cpuPct, watts float64
+	var powerAvail bool
+	dt := now.Sub(tc.prevSampleAt).Seconds()
+	if !tc.prevSampleAt.IsZero() && dt >= 0.5 && dt <= 60.0 {
+		// Fast zero-sleep delta against previous recent pull sample
+		cpuPct, watts, powerAvail = computeCPUAndRAPL(
+			tc.prevCPUIdle, tc.prevCPUTotal, tc.prevRAPLUJ, tc.prevRAPLOk,
+			idleNow, totalNow, eNow, okENow, dt,
+		)
+		tc.prevCPUIdle = idleNow
+		tc.prevCPUTotal = totalNow
+		tc.prevRAPLUJ = eNow
+		tc.prevRAPLOk = okENow
+		tc.prevSampleAt = now
+	} else {
+		// Initial call or after >60s idle gap: take a short 150ms baseline sample
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		idle2, total2 := readCPUStat()
+		e2, okE2 := readRAPLEnergyUJ()
+		sampleNow := time.Now()
+		cpuPct, watts, powerAvail = computeCPUAndRAPL(
+			idleNow, totalNow, eNow, okENow,
+			idle2, total2, e2, okE2, sampleNow.Sub(now).Seconds(),
+		)
+		tc.prevCPUIdle = idle2
+		tc.prevCPUTotal = total2
+		tc.prevRAPLUJ = e2
+		tc.prevRAPLOk = okE2
+		tc.prevSampleAt = sampleNow
+	}
+
+	l1, l5, l15 := readLoadAvg()
+	cpuTemp, nvmeTemp := readHwmonTemps()
+
+	snap.CPU = CPUTelemetry{
+		Percent:    round1(cpuPct),
+		Load1:      l1,
+		Load5:      l5,
+		Load15:     l15,
+		TempC:      cpuTemp,
+		NVMeTempC:  nvmeTemp,
+		PowerWatts: watts,
+		PowerAvail: powerAvail,
 	}
 
 	snap.Memory = readMemAndZswap()
@@ -464,7 +519,7 @@ func (tc *TelemetryCollector) readNetwork(iface string) NetTelemetry {
 		tc.prevNetAt = now
 	}
 
-	if tc.wolCached == "" || time.Since(tc.wolCachedAt) > 5*time.Minute {
+	if tc.wolCached == "" || time.Since(tc.wolCachedAt) > 30*time.Minute {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		out, err := exec.CommandContext(ctx, "/usr/sbin/ethtool", iface).Output()
 		cancel()
@@ -805,15 +860,47 @@ func (tc *TelemetryCollector) querySmartDirect(ctx context.Context, devPath stri
 	return entry
 }
 
+// InvalidateVPN clears the cached VPN and Gluetun PID state so the next read queries fresh state.
+func (tc *TelemetryCollector) InvalidateVPN() {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	tc.vpnCachedAt = time.Time{}
+	tc.gluetunPID = 0
+}
+
 func (tc *TelemetryCollector) readTailscale(ctx context.Context) TailscaleInfo {
-	if !tc.tsCachedAt.IsZero() && time.Since(tc.tsCachedAt) < 30*time.Second {
+	if !tc.tsCachedAt.IsZero() && time.Since(tc.tsCachedAt) < 60*time.Second {
 		return tc.tsCache
 	}
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(cctx, "/usr/bin/tailscale", "status", "--json").Output()
-	if err != nil {
-		return tc.tsCache
+	var out []byte
+	var err error
+	if tc.tsHTTP != nil {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled.sock/localapi/v0/status", nil)
+		if rErr == nil {
+			resp, dErr := tc.tsHTTP.Do(req)
+			if dErr == nil {
+				if resp.StatusCode == 200 {
+					out, err = io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+				} else {
+					err = fmt.Errorf("tailscaled HTTP %d", resp.StatusCode)
+				}
+				resp.Body.Close()
+			} else {
+				err = dErr
+			}
+		} else {
+			err = rErr
+		}
+	} else {
+		err = fmt.Errorf("tailscaled socket client unset")
+	}
+	if err != nil || len(out) == 0 {
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		out, err = exec.CommandContext(cctx, "/usr/bin/tailscale", "status", "--json").Output()
+		cancel()
+		if err != nil {
+			return tc.tsCache
+		}
 	}
 	var parsed struct {
 		Self struct {
@@ -862,12 +949,65 @@ func (tc *TelemetryCollector) readTailscale(ctx context.Context) TailscaleInfo {
 	return info
 }
 
+func (tc *TelemetryCollector) readGluetunProcFiles(pid int) (string, string, bool) {
+	if pid <= 0 {
+		return "", "", false
+	}
+	prefix := tc.gluetunProcRootPrefix
+	if prefix == "" {
+		prefix = "/proc"
+	}
+	base := filepath.Join(prefix, strconv.Itoa(pid), "root", "tmp", "gluetun")
+	ipB, err := os.ReadFile(filepath.Join(base, "ip"))
+	if err != nil {
+		return "", "", false
+	}
+	portB, _ := os.ReadFile(filepath.Join(base, "forwarded_port"))
+	return strings.TrimSpace(string(ipB)), strings.TrimSpace(string(portB)), true
+}
+
 func (tc *TelemetryCollector) readVPN(ctx context.Context) VPNInfo {
-	if !tc.vpnCachedAt.IsZero() && time.Since(tc.vpnCachedAt) < 30*time.Second {
+	if !tc.vpnCachedAt.IsZero() && time.Since(tc.vpnCachedAt) < 60*time.Second {
 		return tc.vpnCache
 	}
 	info := VPNInfo{}
+
+	// 1. Fast zero-fork path: read /proc/<pid>/root/tmp/gluetun/* directly using cached PID
+	if ip, port, ok := tc.readGluetunProcFiles(tc.gluetunPID); ok {
+		if ip != "" {
+			info.Running = true
+			info.PublicIP = ip
+			info.ForwardedPort = port
+		}
+		tc.vpnCache = info
+		tc.vpnCachedAt = time.Now()
+		return info
+	}
+
+	// 2. Refresh Gluetun PID over Docker unix socket
 	if tc.docker != nil {
+		pid, running, err := tc.docker.GetContainerPID(ctx, "gluetun")
+		if err == nil {
+			if !running || pid <= 0 {
+				tc.gluetunPID = 0
+				tc.vpnCache = info
+				tc.vpnCachedAt = time.Now()
+				return info
+			}
+			tc.gluetunPID = pid
+			if ip, port, ok := tc.readGluetunProcFiles(pid); ok {
+				if ip != "" {
+					info.Running = true
+					info.PublicIP = ip
+					info.ForwardedPort = port
+				}
+				tc.vpnCache = info
+				tc.vpnCachedAt = time.Now()
+				return info
+			}
+		}
+
+		// 3. Fallback if container is running but /proc/<pid>/root was inaccessible
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		out, err := tc.docker.ExecSimple(cctx, "gluetun", []string{"sh", "-c", "cat /tmp/gluetun/ip 2>/dev/null; echo '|'; cat /tmp/gluetun/forwarded_port 2>/dev/null"})
 		cancel()

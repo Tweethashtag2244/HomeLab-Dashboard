@@ -87,3 +87,55 @@ func TestPassiveDASDriveZeroWake(t *testing.T) {
 		t.Fatalf("expected STANDBY after 31m idle with 0 smartctl calls, got calls=%d entry=%+v", smartCalls, e5)
 	}
 }
+
+func TestTelemetryFastDeltaAndProcGluetun(t *testing.T) {
+	dir := t.TempDir()
+	pidDir := filepath.Join(dir, "12345", "root", "tmp", "gluetun")
+	if err := os.MkdirAll(pidDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "ip"), []byte("198.51.100.42\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "forwarded_port"), []byte("54321\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tc := &TelemetryCollector{
+		smartCache:            map[string]smartCacheEntry{},
+		lastTemps:             map[string]int{},
+		ioStates:              map[string]driveIOState{},
+		diskstatsPath:         filepath.Join(dir, "missing-diskstats"),
+		gluetunPID:            12345,
+		gluetunProcRootPrefix: dir,
+		wolCached:             "g",
+		wolCachedAt:           time.Now(),
+		tsCachedAt:            time.Now(),
+	}
+
+	vpn := tc.GetVPN(context.Background())
+	if !vpn.Running || vpn.PublicIP != "198.51.100.42" || vpn.ForwardedPort != "54321" {
+		t.Fatalf("expected direct /proc read for gluetun, got %+v", vpn)
+	}
+	tc.InvalidateVPN()
+	if tc.gluetunPID != 0 || !tc.vpnCachedAt.IsZero() {
+		t.Fatalf("expected InvalidateVPN to clear PID and timestamp")
+	}
+
+	// First Collect runs short baseline window; second Collect uses fast zero-sleep delta
+	_ = tc.Collect(context.Background())
+	if tc.prevSampleAt.IsZero() {
+		t.Fatalf("expected prevSampleAt recorded on initial Collect")
+	}
+	tc.prevSampleAt = time.Now().Add(-3 * time.Second)
+	tc.lastSnapAt = time.Now().Add(-3 * time.Second)
+	start := time.Now()
+	snap2 := tc.Collect(context.Background())
+	elapsed := time.Since(start)
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("expected fast-delta Collect without 150ms sleep, took %v", elapsed)
+	}
+	if snap2.Timestamp == 0 {
+		t.Fatalf("expected valid snapshot timestamp")
+	}
+}

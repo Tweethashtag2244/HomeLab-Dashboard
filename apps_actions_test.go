@@ -247,3 +247,85 @@ func TestJellyfinScheduledTasksAndActions(t *testing.T) {
 		t.Fatalf("expected invalid task ID rejection")
 	}
 }
+
+func TestSeerrAndJellyfinCachingAndInvalidation(t *testing.T) {
+	seerrReqHits := 0
+	seerrSrvHits := 0
+	jfTasksHits := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/service/radarr":
+			seerrSrvHits++
+			_, _ = w.Write([]byte(`[{"id":0,"name":"radarr","is4k":false,"isDefault":true,"activeProfileId":4,"activeDirectory":"/movies"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/service/radarr/0":
+			_, _ = w.Write([]byte(`{"profiles":[{"id":4,"name":"1080p"}],"rootFolders":[{"path":"/movies"}],"tags":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/service/sonarr":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/request/count":
+			_, _ = w.Write([]byte(`{"pending":1,"total":1}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/request":
+			seerrReqHits++
+			_, _ = w.Write([]byte(`{"results":[{"id":1,"status":1,"type":"movie","serverId":0,"profileId":4,"rootFolder":"/movies","tags":[],"seasons":[],"media":{"tmdbId":99,"mediaType":"movie","status":2},"requestedBy":{"username":"alice"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/movie/99":
+			_, _ = w.Write([]byte(`{"title":"Arrival","releaseDate":"2016-11-11"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/request/1/approve":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/ScheduledTasks":
+			jfTasksHits++
+			_, _ = w.Write([]byte(`[{"Id":"t1","Name":"Scan","Category":"Library","State":"Idle"}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/ScheduledTasks/Running/t1":
+			w.WriteHeader(204)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	ac := NewAppController(&AppConfig{Values: map[string]string{
+		"JELLYSEERR_API_KEY": "k1",
+		"JELLYFIN_API_KEY":   "k2",
+	}}, nil)
+	ac.seerrBaseURL = srv.URL
+	ac.jellyfinBaseURL = srv.URL
+
+	if _, err := ac.SeerrRequests(context.Background(), "pending", 25); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ac.SeerrRequests(context.Background(), "pending", 25); err != nil {
+		t.Fatal(err)
+	}
+	if seerrReqHits != 1 || seerrSrvHits != 1 {
+		t.Fatalf("expected cached Seerr overview+servers (1, 1), got req=%d srv=%d", seerrReqHits, seerrSrvHits)
+	}
+
+	if err := ac.SeerrRespond(context.Background(), 1, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ac.SeerrRequests(context.Background(), "pending", 25); err != nil {
+		t.Fatal(err)
+	}
+	if seerrReqHits != 2 || seerrSrvHits != 1 {
+		t.Fatalf("expected overview refresh (req=2) while servers stay cached (srv=1), got req=%d srv=%d", seerrReqHits, seerrSrvHits)
+	}
+
+	if _, err := ac.JellyfinTasks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ac.JellyfinTasks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if jfTasksHits != 1 {
+		t.Fatalf("expected cached Jellyfin tasks (1), got %d", jfTasksHits)
+	}
+	if _, err := ac.JellyfinTaskAction(context.Background(), "t1", "start"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ac.JellyfinTasks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if jfTasksHits != 2 {
+		t.Fatalf("expected Jellyfin tasks cache invalidation after start (2), got %d", jfTasksHits)
+	}
+}

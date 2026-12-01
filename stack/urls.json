@@ -1,11 +1,13 @@
 {
   "public_hosts": {
     "local": "http://192.168.1.100:3005",
-    "remote": "https://home.homelab.example.com"
+    "remote": "https://home.homelab.example.com",
+    "fallback_remote": "https://public.homelab.example.com"
   },
   "admin_hosts": {
     "local": "http://192.168.1.100:3006",
-    "remote": "https://admin.homelab.example.com"
+    "remote": "https://admin.homelab.example.com",
+    "fallback_remote": "https://dashboard.homelab.example.com"
   },
   "dual_url_services": [
     { "name": "Jellyfin",      "public": true,  "local": "http://192.168.1.100:8097",  "remote": "https://jellyfin.homelab.example.com" },
