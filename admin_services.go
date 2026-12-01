@@ -587,15 +587,16 @@ func (m *AdminServiceManager) backupConfigFilesLocked() {
 	_ = os.MkdirAll(m.backupDir, 0700)
 	ts := time.Now().Format("20060102-150405")
 	for _, pair := range [][2]string{
-		{m.adminServicesPath, "admin-services.yaml." + ts + ".bak"},
-		{m.adminSettingsPath, "admin-settings.yaml." + ts + ".bak"},
+		{m.adminServicesPath, "admin-services.yaml."},
+		{m.adminSettingsPath, "admin-settings.yaml."},
 	} {
 		if pair[0] == "" {
 			continue
 		}
 		if b, err := os.ReadFile(pair[0]); err == nil {
-			_ = os.WriteFile(filepath.Join(m.backupDir, pair[1]), b, 0600)
+			_ = os.WriteFile(filepath.Join(m.backupDir, pair[1]+ts+".bak"), b, 0600)
 		}
+		pruneBackups(m.backupDir, pair[1], 20)
 	}
 }
 

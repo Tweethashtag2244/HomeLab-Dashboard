@@ -56,20 +56,25 @@ var onDemandContainers = map[string]struct {
 }
 
 type ContainerSummary struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Label     string          `json:"label"`
-	Image     string          `json:"image"`
-	State     string          `json:"state"`
-	Status    string          `json:"status"`
-	Project   string          `json:"project"`
-	Protected bool            `json:"protected"`
-	OnDemand  bool            `json:"on_demand"`
-	Ports     []ContainerPort `json:"ports,omitempty"`
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Label       string          `json:"label"`
+	Image       string          `json:"image"`
+	State       string          `json:"state"`
+	Status      string          `json:"status"`
+	Project     string          `json:"project"`
+	Service     string          `json:"service,omitempty"`
+	WorkingDir  string          `json:"working_dir,omitempty"`
+	ConfigFiles string          `json:"config_files,omitempty"`
+	StackSource string          `json:"stack_source,omitempty"`
+	Protected   bool            `json:"protected"`
+	OnDemand    bool            `json:"on_demand"`
+	Ports       []ContainerPort `json:"ports,omitempty"`
 }
 
 type DockerClient struct {
-	http *http.Client
+	http             *http.Client
+	portainerDataDir string
 }
 
 func NewDockerClient(sockPath string) *DockerClient {
@@ -176,17 +181,33 @@ func (dc *DockerClient) ListContainers(ctx context.Context) ([]ContainerSummary,
 			}
 			return ports[i].PrivatePort < ports[j].PrivatePort
 		})
+		project := strings.TrimSpace(c.Labels["com.docker.compose.project"])
+		service := strings.TrimSpace(c.Labels["com.docker.compose.service"])
+		pDir := dc.portainerDataDir
+		if strings.TrimSpace(pDir) == "" {
+			pDir = defaultPortainerDataDir
+		}
+		wdir := resolveHostComposePath(strings.TrimSpace(c.Labels["com.docker.compose.project.working_dir"]), pDir)
+		cfgFiles := resolveHostComposePathList(strings.TrimSpace(c.Labels["com.docker.compose.project.config_files"]), pDir)
+		stackSrc := ""
+		if project != "" {
+			stackSrc = classifyStackSource(cfgFiles, wdir, pDir)
+		}
 		out = append(out, ContainerSummary{
-			ID:        shortID,
-			Name:      name,
-			Label:     label,
-			Image:     c.Image,
-			State:     c.State,
-			Status:    c.Status,
-			Project:   c.Labels["com.docker.compose.project"],
-			Protected: protectedContainers[name],
-			OnDemand:  isOD,
-			Ports:     ports,
+			ID:          shortID,
+			Name:        name,
+			Label:       label,
+			Image:       c.Image,
+			State:       c.State,
+			Status:      c.Status,
+			Project:     project,
+			Service:     service,
+			WorkingDir:  wdir,
+			ConfigFiles: cfgFiles,
+			StackSource: stackSrc,
+			Protected:   protectedContainers[name],
+			OnDemand:    isOD,
+			Ports:       ports,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
