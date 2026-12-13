@@ -1617,8 +1617,12 @@ func (ac *AppController) TriggerAppAction(ctx context.Context, app, action strin
 		if ac.docker == nil {
 			return "", errors.New("docker client unavailable")
 		}
-		if err := ac.docker.ContainerAction(ctx, "gluetun", "restart"); err != nil {
+		deps, err := ac.docker.ContainerActionWithDependents(ctx, "gluetun", "restart")
+		if err != nil {
 			return "", err
+		}
+		if len(deps) > 0 {
+			return fmt.Sprintf("Gluetun VPN restarted (+ %d dependent containers: %s)", len(deps), strings.Join(deps, ", ")), nil
 		}
 		return "Gluetun VPN container restarted", nil
 	}

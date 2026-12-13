@@ -75,6 +75,7 @@ type ContainerSummary struct {
 type DockerClient struct {
 	http             *http.Client
 	portainerDataDir string
+	waitPollInterval time.Duration
 }
 
 func NewDockerClient(sockPath string) *DockerClient {
@@ -358,6 +359,163 @@ func (dc *DockerClient) ContainerAction(ctx context.Context, name, action string
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return fmt.Errorf("docker %s %s failed (HTTP %d): %s", action, name, resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
+type containerDetail struct {
+	ID           string
+	Name         string
+	Running      bool
+	HasHealth    bool
+	HealthStatus string
+	NetworkMode  string
+}
+
+func (dc *DockerClient) inspectContainerDetail(ctx context.Context, name string) (containerDetail, error) {
+	if !validContainerName.MatchString(name) {
+		return containerDetail{}, errors.New("invalid container name")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://docker/containers/%s/json", name), nil)
+	if err != nil {
+		return containerDetail{}, err
+	}
+	resp, err := dc.http.Do(req)
+	if err != nil {
+		return containerDetail{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return containerDetail{}, fmt.Errorf("docker inspect %s HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed struct {
+		ID    string `json:"Id"`
+		Name  string `json:"Name"`
+		State struct {
+			Running bool `json:"Running"`
+			Health  *struct {
+				Status string `json:"Status"`
+			} `json:"Health"`
+		} `json:"State"`
+		HostConfig struct {
+			NetworkMode string `json:"NetworkMode"`
+		} `json:"HostConfig"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&parsed); err != nil {
+		return containerDetail{}, err
+	}
+	cleanName := strings.TrimPrefix(parsed.Name, "/")
+	if cleanName == "" {
+		cleanName = name
+	}
+	det := containerDetail{
+		ID:          parsed.ID,
+		Name:        cleanName,
+		Running:     parsed.State.Running,
+		NetworkMode: parsed.HostConfig.NetworkMode,
+	}
+	if parsed.State.Health != nil {
+		det.HasHealth = true
+		det.HealthStatus = strings.ToLower(strings.TrimSpace(parsed.State.Health.Status))
+	}
+	return det, nil
+}
+
+// FindNetNSDependents returns sorted names of running containers whose NetworkMode shares targetName's network namespace.
+func (dc *DockerClient) FindNetNSDependents(ctx context.Context, targetName string) ([]string, error) {
+	target, err := dc.inspectContainerDetail(ctx, targetName)
+	if err != nil {
+		return nil, err
+	}
+	all, err := dc.ListContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	shortID := target.ID
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+	var deps []string
+	for _, c := range all {
+		if c.State != "running" || strings.EqualFold(c.Name, target.Name) || strings.EqualFold(c.Name, targetName) {
+			continue
+		}
+		det, err := dc.inspectContainerDetail(ctx, c.Name)
+		if err != nil {
+			continue
+		}
+		nm := strings.TrimSpace(det.NetworkMode)
+		if (target.ID != "" && nm == "container:"+target.ID) ||
+			(shortID != "" && nm == "container:"+shortID) ||
+			nm == "container:"+target.Name ||
+			nm == "container:"+targetName {
+			deps = append(deps, det.Name)
+		}
+	}
+	sort.Slice(deps, func(i, j int) bool {
+		return strings.ToLower(deps[i]) < strings.ToLower(deps[j])
+	})
+	return deps, nil
+}
+
+// WaitContainerReady polls until the container is running (and healthy if it defines a Docker healthcheck).
+func (dc *DockerClient) WaitContainerReady(ctx context.Context, name string, maxWait time.Duration) error {
+	if maxWait <= 0 {
+		maxWait = 25 * time.Second
+	}
+	poll := dc.waitPollInterval
+	if poll <= 0 {
+		poll = 1 * time.Second
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		det, err := dc.inspectContainerDetail(ctx, name)
+		if err == nil && det.Running && (!det.HasHealth || det.HealthStatus == "healthy") {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return fmt.Errorf("timeout waiting for %s: %w", name, err)
+			}
+			return fmt.Errorf("timeout waiting for %s to become ready (running=%v health=%q)", name, det.Running, det.HealthStatus)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
+// ContainerActionWithDependents runs ContainerAction and, for start/restart, restarts any running containers
+// sharing the target's network namespace (e.g. network_mode: service:gluetun) once the target is ready.
+func (dc *DockerClient) ContainerActionWithDependents(ctx context.Context, name, action string) ([]string, error) {
+	if action != "restart" && action != "start" {
+		return nil, dc.ContainerAction(ctx, name, action)
+	}
+	var deps []string
+	if action == "restart" {
+		deps, _ = dc.FindNetNSDependents(ctx, name)
+	}
+	if err := dc.ContainerAction(ctx, name, action); err != nil {
+		return nil, err
+	}
+	if action == "start" {
+		deps, _ = dc.FindNetNSDependents(ctx, name)
+	}
+	if len(deps) == 0 {
+		return nil, nil
+	}
+	_ = dc.WaitContainerReady(ctx, name, 25*time.Second)
+	var restarted []string
+	var errs []error
+	for _, dep := range deps {
+		if err := dc.ContainerAction(ctx, dep, "restart"); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", dep, err))
+			continue
+		}
+		restarted = append(restarted, dep)
+	}
+	return restarted, errors.Join(errs...)
 }
 
 func (dc *DockerClient) ExecSimple(ctx context.Context, container string, cmd []string) (string, error) {

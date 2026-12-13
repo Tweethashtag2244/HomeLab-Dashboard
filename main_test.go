@@ -2,7 +2,11 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -151,5 +155,82 @@ func TestEmbeddedAssetsGzipAndETag304(t *testing.T) {
 	handler(w3, r3)
 	if w3.Code != 200 || w3.Header().Get("Content-Encoding") != "" || w3.Body.String() != bodyJS {
 		t.Fatalf("expected raw 200 response, got code=%d enc=%q", w3.Code, w3.Header().Get("Content-Encoding"))
+	}
+}
+
+type fakeNetTimeoutErr struct{}
+
+func (fakeNetTimeoutErr) Error() string   { return "i/o timeout" }
+func (fakeNetTimeoutErr) Timeout() bool   { return true }
+func (fakeNetTimeoutErr) Temporary() bool { return true }
+
+func TestReverseProxyErrorHandlingAndStaleDockerCache(t *testing.T) {
+	var logs []string
+	logf := func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	// 1. context.Canceled must NOT log or emit 502
+	reqCancel := httptest.NewRequest(http.MethodGet, "/api/services/proxy", nil)
+	recCancel := httptest.NewRecorder()
+	handleReverseProxyError(recCancel, reqCancel, context.Canceled, logf)
+	if len(logs) != 0 {
+		t.Fatalf("expected 0 logs on context.Canceled, got %v", logs)
+	}
+
+	// 2. Timeout error returns 504 Gateway Timeout
+	reqTO := httptest.NewRequest(http.MethodGet, "/api/services/proxy", nil)
+	recTO := httptest.NewRecorder()
+	var netErr net.Error = fakeNetTimeoutErr{}
+	handleReverseProxyError(recTO, reqTO, netErr, logf)
+	if recTO.Code != http.StatusGatewayTimeout || len(logs) != 1 {
+		t.Fatalf("expected 504 + 1 log, got code=%d logs=%v", recTO.Code, logs)
+	}
+
+	// 3. Other dial error returns 502 Bad Gateway
+	reqDial := httptest.NewRequest(http.MethodGet, "/api/services", nil)
+	recDial := httptest.NewRecorder()
+	handleReverseProxyError(recDial, reqDial, errors.New("connection refused"), logf)
+	if recDial.Code != http.StatusBadGateway || len(logs) != 2 {
+		t.Fatalf("expected 502 + 2 logs, got code=%d logs=%v", recDial.Code, logs)
+	}
+
+	// 4. dockerProxyCache serves STALE entry when expired <60s and upstream fails
+	var failUpstream atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failUpstream.Load() {
+			hj, ok := w.(http.Hijacker)
+			if ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"stats":{"jellyfin":{"cpu":1.0}}}`))
+	}))
+	defer upstream.Close()
+
+	u, _ := url.Parse(upstream.URL)
+	cache := newDockerProxyCache(u, upstream.Client().Transport)
+
+	req1 := httptest.NewRequest(http.MethodGet, "http://192.168.1.100:3006/api/docker/stats", nil)
+	rec1 := httptest.NewRecorder()
+	cache.Serve(rec1, req1, 50*time.Millisecond)
+	if rec1.Code != 200 || rec1.Header().Get("X-CasaVault-Cache") != "MISS" {
+		t.Fatalf("expected initial 200 MISS, got %d %q", rec1.Code, rec1.Header().Get("X-CasaVault-Cache"))
+	}
+
+	// Expire entry (<60s stale) and break upstream
+	time.Sleep(80 * time.Millisecond)
+	failUpstream.Store(true)
+
+	req2 := httptest.NewRequest(http.MethodGet, "http://192.168.1.100:3006/api/docker/stats", nil)
+	rec2 := httptest.NewRecorder()
+	cache.Serve(rec2, req2, 50*time.Millisecond)
+	if rec2.Code != 200 || rec2.Header().Get("X-CasaVault-Cache") != "STALE" || !strings.Contains(rec2.Body.String(), "jellyfin") {
+		t.Fatalf("expected 200 STALE fallback, got code=%d hdr=%q body=%q", rec2.Code, rec2.Header().Get("X-CasaVault-Cache"), rec2.Body.String())
 	}
 }
