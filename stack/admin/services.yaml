@@ -225,11 +225,16 @@
         href: http://192.168.1.244
         description: Local 1 Gbps Wi-Fi AP
         siteMonitor: http://192.168.1.244
+    - OpenWrt JCOW414 Router:
+        icon: openwrt.png
+        href: http://192.168.1.1
+        description: Primary LAN Router (192.168.1.1 · LuCI)
+        siteMonitor: http://192.168.1.1
     - Jio Fiber Gateway:
         icon: router.png
-        href: http://192.168.1.1
-        description: ISP WAN Gateway (CGNAT)
-        ping: 192.168.1.1
+        href: http://192.168.0.1
+        description: Upstream ISP WAN Gateway (192.168.0.1)
+        ping: 192.168.0.1
 
 - On-Demand Utilities:
     - Stirling PDF:

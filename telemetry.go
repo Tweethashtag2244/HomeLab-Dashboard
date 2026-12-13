@@ -148,9 +148,10 @@ type smartCacheEntry struct {
 }
 
 type driveIOState struct {
-	DevName    string `json:"dev_name"`
-	IOCount    uint64 `json:"io_count"`
-	LastIOUnix int64  `json:"last_io_unix"`
+	DevName        string `json:"dev_name"`
+	IOCount        uint64 `json:"io_count"`
+	LastIOUnix     int64  `json:"last_io_unix"`
+	LastSampleUnix int64  `json:"last_sample_unix,omitempty"`
 }
 
 type TelemetryCollector struct {
@@ -674,14 +675,106 @@ func (tc *TelemetryCollector) readDiskIOCount(devPath string) (string, uint64, b
 	return devName, 0, false
 }
 
+const (
+	passiveStaleGapSec     = int64(180)
+	passiveLiveSmartMaxGap = int64(20)
+	passiveLiveSmartMinOps = uint64(4)
+)
+
+// SamplePassiveDrives polls /proc/diskstats for passive USB-SATA drives without ever invoking smartctl.
+func (tc *TelemetryCollector) SamplePassiveDrives() {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	now := time.Now()
+	for _, spec := range trackedDrives {
+		if spec.Kind == "hdd" && spec.NoCheckPowerMode && spec.SmartByID != "" {
+			tc.observePassiveDASIO(spec, now)
+		}
+	}
+}
+
+// StartPassiveDriveWatcher periodically samples /proc/diskstats so real I/O is observed
+// even while the Admin dashboard is closed, preventing stale-gap false RUNNING states.
+func (tc *TelemetryCollector) StartPassiveDriveWatcher(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	tc.SamplePassiveDrives()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tc.SamplePassiveDrives()
+		}
+	}
+}
+
+func (tc *TelemetryCollector) observePassiveDASIO(spec driveSpec, now time.Time) (driveIOState, bool) {
+	devPath := spec.SmartByID
+	devName, ioNow, okIO := tc.readDiskIOCount(devPath)
+	prev, hadPrev := tc.ioStates[devPath]
+	if !okIO {
+		return prev, false
+	}
+
+	nowUnix := now.Unix()
+	sampleGap := nowUnix - prev.LastSampleUnix
+	isFresh := hadPrev && prev.LastSampleUnix > 0 && sampleGap >= 0 && sampleGap <= passiveStaleGapSec
+
+	if !hadPrev {
+		// First observation: record baseline WITHOUT waking the drive (treat as standby until real I/O occurs).
+		prev = driveIOState{DevName: devName, IOCount: ioNow, LastIOUnix: 0, LastSampleUnix: nowUnix}
+		tc.ioStates[devPath] = prev
+		tc.saveIOStates()
+		return prev, false
+	}
+
+	if prev.DevName != devName || ioNow < prev.IOCount {
+		// USB hotplug/re-enumeration or host reboot counter reset.
+		lastIO := prev.LastIOUnix
+		if isFresh {
+			lastIO = nowUnix
+		}
+		prev = driveIOState{DevName: devName, IOCount: ioNow, LastIOUnix: lastIO, LastSampleUnix: nowUnix}
+		tc.ioStates[devPath] = prev
+		tc.saveIOStates()
+		return prev, false
+	}
+
+	if ioNow > prev.IOCount {
+		delta := ioNow - prev.IOCount
+		if isFresh {
+			prev = driveIOState{DevName: devName, IOCount: ioNow, LastIOUnix: nowUnix, LastSampleUnix: nowUnix}
+			tc.ioStates[devPath] = prev
+			tc.saveIOStates()
+			allowLiveSmart := sampleGap <= passiveLiveSmartMaxGap && delta >= passiveLiveSmartMinOps
+			return prev, allowLiveSmart
+		}
+		// Stale baseline (e.g. legacy state without LastSampleUnix, or gap > 3m):
+		// re-baseline WITHOUT bumping LastIOUnix and WITHOUT waking the drive.
+		prev = driveIOState{DevName: devName, IOCount: ioNow, LastIOUnix: prev.LastIOUnix, LastSampleUnix: nowUnix}
+		tc.ioStates[devPath] = prev
+		tc.saveIOStates()
+		return prev, false
+	}
+
+	// Idle (ioNow == prev.IOCount && prev.DevName == devName): update in-memory sample time only.
+	prev.LastSampleUnix = nowUnix
+	tc.ioStates[devPath] = prev
+	return prev, false
+}
+
 // readPassiveDASDrive monitors drives behind USB-SATA bridges (like Realtek RTL9201DP)
 // where ATA CHECK POWER MODE is unimplemented and smartctl -n standby ignores -n and
 // physically spins up sleeping drives.
 //
 // Zero ATA/SMART commands are EVER issued while the drive is idle.
-// Only genuine kernel /proc/diskstats read+write activity triggers a live SMART temp sample
-// (throttled to 5 min and stopped immediately once I/O stops so the 30m spindown countdown
-// is never reset).
+// Only genuine kernel /proc/diskstats read+write activity within a fresh sample window triggers
+// a live SMART temp sample (throttled to 5 min and stopped immediately once I/O stops so the
+// 30m spindown countdown is never reset).
 func (tc *TelemetryCollector) readPassiveDASDrive(ctx context.Context, spec driveSpec) smartCacheEntry {
 	devPath := spec.SmartByID
 	standbyAfter := spec.StandbyAfter
@@ -690,24 +783,7 @@ func (tc *TelemetryCollector) readPassiveDASDrive(ctx context.Context, spec driv
 	}
 
 	now := time.Now()
-	devName, ioNow, okIO := tc.readDiskIOCount(devPath)
-	prev, hadPrev := tc.ioStates[devPath]
-
-	ioChanged := false
-	if okIO {
-		if !hadPrev {
-			// First observation: record baseline WITHOUT waking the drive (treat as standby until real I/O occurs).
-			prev = driveIOState{DevName: devName, IOCount: ioNow, LastIOUnix: 0}
-			tc.ioStates[devPath] = prev
-			tc.saveIOStates()
-		} else if prev.DevName != devName || ioNow != prev.IOCount {
-			// Real disk I/O occurred (or USB device re-attached) -> drive is awake now!
-			ioChanged = true
-			prev = driveIOState{DevName: devName, IOCount: ioNow, LastIOUnix: now.Unix()}
-			tc.ioStates[devPath] = prev
-			tc.saveIOStates()
-		}
-	}
+	prev, allowLiveSmart := tc.observePassiveDASIO(spec, now)
 
 	// Determine whether drive is currently within its post-I/O active window or spun down
 	isActive := false
@@ -732,10 +808,10 @@ func (tc *TelemetryCollector) readPassiveDASDrive(ctx context.Context, spec driv
 		return entry
 	}
 
-	// Drive is ACTIVE due to real I/O. Only read live SMART temp if I/O JUST happened
+	// Drive is ACTIVE due to real I/O. Only read live SMART temp if fresh I/O JUST happened
 	// (so we never reset the standby timer once I/O goes quiet!) and at most once per 5m.
 	cached, hasCached := tc.smartCache[devPath]
-	if ioChanged && (!hasCached || cached.state != "ACTIVE" || time.Since(cached.at) >= 5*time.Minute) {
+	if allowLiveSmart && (!hasCached || cached.state != "ACTIVE" || time.Since(cached.at) >= 5*time.Minute) {
 		live := tc.runSmart(ctx, devPath, false)
 		live.state = "ACTIVE"
 		if live.tempC == nil {
@@ -746,6 +822,12 @@ func (tc *TelemetryCollector) readPassiveDASDrive(ctx context.Context, spec driv
 			}
 		}
 		tc.smartCache[devPath] = live
+		if postDev, postIO, okPost := tc.readDiskIOCount(devPath); okPost && postDev == prev.DevName && postIO > prev.IOCount {
+			cur := tc.ioStates[devPath]
+			cur.IOCount = postIO
+			tc.ioStates[devPath] = cur
+			tc.saveIOStates()
+		}
 		return live
 	}
 

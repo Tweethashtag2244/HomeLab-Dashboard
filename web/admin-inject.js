@@ -6,7 +6,7 @@
     var link = document.createElement('link');
     link.id = 'cv-admin-css';
     link.rel = 'stylesheet';
-    link.href = '/ctrl/static/admin-inject.css?v=15';
+    link.href = '/ctrl/static/admin-inject.css?v=16';
     document.head.appendChild(link);
   }
 
@@ -55,6 +55,8 @@
   // ===== 1. HOST-AWARE DUAL URL MAP =====
   var HOST = window.location.hostname;
   var IS_LOCAL = /^(192\.168\.|10\.|100\.|127\.|localhost$)/i.test(HOST);
+  var ADMIN_LOCAL_URL = 'http://192.168.1.100:3006';
+  var ADMIN_REMOTE_URL = 'https://admin.homelab.example.com';
   var PUBLIC_REMOTE_URL = 'https://home.homelab.example.com';
 
   var BUILTIN_DUAL_URLS = [
@@ -171,7 +173,7 @@
         if (a.getAttribute('href') !== target) a.setAttribute('href', target);
         a.querySelectorAll('.cv-lan-badge').forEach(function (x) { x.remove(); });
         if (card) card.querySelectorAll('.cv-lan-badge').forEach(function (x) { x.remove(); });
-      } else if (!IS_LOCAL && !isIconLink && /^https?:\/\/192\.168\.1\./i.test(orig)) {
+      } else if (!IS_LOCAL && !isIconLink && /^https?:\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(orig)) {
         var nameEl = a.querySelector('.service-name');
         if (nameEl && !(card && card.querySelector('.cv-lan-badge')) && !nameEl.querySelector('.cv-lan-badge')) {
           var b = document.createElement('span');
@@ -692,6 +694,10 @@
     if (document.getElementById('cv-topbar-wrap')) return;
     var container = document.querySelector('#inner_wrapper > .container') || document.querySelector('#inner_wrapper') || document.body;
     var pubHref = IS_LOCAL ? ('http://' + HOST + ':3005') : PUBLIC_REMOTE_URL;
+    var routeSwitchHref = IS_LOCAL ? ADMIN_REMOTE_URL : ADMIN_LOCAL_URL;
+    var routeSwitchTitle = IS_LOCAL
+      ? ('Switch to Remote HTTPS (' + ADMIN_REMOTE_URL + ')')
+      : ('Switch to Direct LAN (' + ADMIN_LOCAL_URL + ')');
 
     var topWrap = document.createElement('div');
     topWrap.id = 'cv-topbar-wrap';
@@ -699,7 +705,7 @@
       '<div class="cv-topbar cv-glass">' +
         '<div class="cv-brand-group">' +
           '<span class="cv-brand">CASAVAULT // ADMIN</span>' +
-          '<span class="cv-route-pill">' + (IS_LOCAL ? 'DIRECT LAN 1G' : 'REMOTE HTTPS') + '</span>' +
+          '<a class="cv-route-pill cv-route-switch" id="cv-route-switch" href="' + routeSwitchHref + '" title="' + routeSwitchTitle + '">' + (IS_LOCAL ? 'DIRECT LAN 1G' : 'REMOTE HTTPS') + '</a>' +
         '</div>' +
         '<form class="cv-search-form" id="cv-search-form">' +
           '<input id="cv-search-input" type="search" placeholder="Search Google…" autocomplete="off" />' +

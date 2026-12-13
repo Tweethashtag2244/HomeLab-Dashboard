@@ -243,6 +243,11 @@ var builtinPublicPresets = map[string]builtinPublicPreset{
 		SiteMonitor:   "http://192.168.1.244",
 		EnableMonitor: true,
 	},
+	"openwrt jcow414 router": {
+		PublicGroup:   "Host, Cloud & Network",
+		Description:   "Primary LAN Router",
+		EnableMonitor: false,
+	},
 	"jio fiber gateway": {
 		PublicGroup:   "Host, Cloud & Network",
 		Description:   "ISP Gateway",

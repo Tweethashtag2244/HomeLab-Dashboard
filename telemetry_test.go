@@ -65,8 +65,8 @@ func TestPassiveDASDriveZeroWake(t *testing.T) {
 		t.Fatalf("expected 0 smartctl calls and STANDBY, got calls=%d state=%s", smartCalls, e2.state)
 	}
 
-	// 3. Real disk I/O occurs -> transitions to ACTIVE and reads live temp ONCE
-	writeStats("4125", "504")
+	// 3. Real disk I/O (>=4 ops in fresh <=20s window) -> transitions to ACTIVE and reads live temp ONCE
+	writeStats("4125", "505")
 	e3 := tc.readPassiveDASDrive(context.Background(), spec)
 	if smartCalls != 1 || e3.state != "ACTIVE" || e3.tempC == nil || *e3.tempC != 44 || e3.tempIsLast {
 		t.Fatalf("expected 1 live smartctl call and ACTIVE 44C, got calls=%d entry=%+v", smartCalls, e3)
@@ -137,5 +137,94 @@ func TestTelemetryFastDeltaAndProcGluetun(t *testing.T) {
 	}
 	if snap2.Timestamp == 0 {
 		t.Fatalf("expected valid snapshot timestamp")
+	}
+}
+
+func TestPassiveDASDriveStaleGapNoFalseWake(t *testing.T) {
+	dir := t.TempDir()
+	fakeDev := filepath.Join(dir, "sde")
+	fakeDevNew := filepath.Join(dir, "sdf")
+	if err := os.WriteFile(fakeDev, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeDevNew, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	fakeByID := filepath.Join(dir, "ata-ST1000DM010_STALE")
+	if err := os.Symlink(fakeDev, fakeByID); err != nil {
+		t.Fatal(err)
+	}
+	diskstats := filepath.Join(dir, "diskstats")
+	writeStats := func(dev, reads, writes string) {
+		line := "   8      64 " + dev + " " + reads + " 0 0 0 " + writes + " 0 0 0 0 0 0\n"
+		if err := os.WriteFile(diskstats, []byte(line), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStats("sde", "4228", "494")
+
+	smartCalls := 0
+	tc := &TelemetryCollector{
+		smartCache: map[string]smartCacheEntry{},
+		lastTemps:  map[string]int{fakeByID: 37},
+		ioStates: map[string]driveIOState{
+			// Legacy state with LastSampleUnix == 0 and older IOCount
+			fakeByID: {DevName: "sde", IOCount: 4000, LastIOUnix: 0, LastSampleUnix: 0},
+		},
+		ioStatesPath:  filepath.Join(dir, "io.json"),
+		diskstatsPath: diskstats,
+		smartRunner: func(ctx context.Context, devPath string, checkStandby bool) smartCacheEntry {
+			smartCalls++
+			v := 40
+			return smartCacheEntry{at: time.Now(), state: "ACTIVE", tempC: &v}
+		},
+	}
+
+	spec := driveSpec{
+		Name:             "prox-share-2 (DAS 1TB)",
+		Kind:             "hdd",
+		SmartByID:        fakeByID,
+		NoCheckPowerMode: true,
+		StandbyAfter:     30 * time.Minute,
+	}
+
+	// 1. Legacy/stale baseline with higher ioNow must re-baseline WITHOUT waking or reporting RUNNING
+	e1 := tc.readPassiveDASDrive(context.Background(), spec)
+	if smartCalls != 0 || e1.state != "STANDBY" {
+		t.Fatalf("expected STANDBY and 0 smartctl calls on legacy stale baseline, got calls=%d state=%s", smartCalls, e1.state)
+	}
+
+	// 2. Stale gap (>180s) + device-letter change must also stay STANDBY with 0 smartctl calls
+	st := tc.ioStates[fakeByID]
+	st.LastSampleUnix = time.Now().Add(-10 * time.Minute).Unix()
+	tc.ioStates[fakeByID] = st
+	_ = os.Remove(fakeByID)
+	if err := os.Symlink(fakeDevNew, fakeByID); err != nil {
+		t.Fatal(err)
+	}
+	writeStats("sdf", "4235", "495")
+	e2 := tc.readPassiveDASDrive(context.Background(), spec)
+	if smartCalls != 0 || e2.state != "STANDBY" {
+		t.Fatalf("expected STANDBY and 0 smartctl calls on stale device rename, got calls=%d state=%s", smartCalls, e2.state)
+	}
+
+	// 3. Fresh 1-op delta (<4 ops) -> ACTIVE without invoking smartctl
+	writeStats("sdf", "4236", "495")
+	e3 := tc.readPassiveDASDrive(context.Background(), spec)
+	if smartCalls != 0 || e3.state != "ACTIVE" {
+		t.Fatalf("expected ACTIVE with 0 smartctl calls for 1-op probe, got calls=%d state=%s", smartCalls, e3.state)
+	}
+
+	// 4. Watcher observePassiveDASIO records LastIOUnix on fresh I/O with 0 smartctl calls, and expires to STANDBY after 31m
+	writeStats("sdf", "4250", "500")
+	stObs, _ := tc.observePassiveDASIO(spec, time.Now())
+	if smartCalls != 0 || stObs.LastIOUnix == 0 {
+		t.Fatalf("expected watcher to record LastIOUnix with 0 smartctl calls, got calls=%d st=%+v", smartCalls, stObs)
+	}
+	stObs.LastIOUnix = time.Now().Add(-31 * time.Minute).Unix()
+	tc.ioStates[fakeByID] = stObs
+	e4 := tc.readPassiveDASDrive(context.Background(), spec)
+	if smartCalls != 0 || e4.state != "STANDBY" {
+		t.Fatalf("expected STANDBY after 31m cooldown with 0 smartctl calls, got calls=%d state=%s", smartCalls, e4.state)
 	}
 }
