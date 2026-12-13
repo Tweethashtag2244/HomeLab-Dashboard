@@ -92,6 +92,8 @@ func main() {
 	appCfg := LoadEnvConfig(configEnvPath)
 	dockerClient := NewDockerClient(dockerSock)
 	telemetry := NewTelemetryCollector(dockerClient)
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	go telemetry.StartPassiveDriveWatcher(watchCtx, 60*time.Second)
 	apps := NewAppController(appCfg, dockerClient)
 	appearance, err := NewAppearanceManager(appearancePath, wallpapersDir, publicCustomJS)
 	if err != nil {
@@ -1056,6 +1058,7 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
+	watchCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
