@@ -470,3 +470,98 @@ func TestPruneBackupsKeepsNewest(t *testing.T) {
 		t.Fatalf("unrelated stack backup must remain untouched: %v", err)
 	}
 }
+
+func TestStackOrderedRestartForServiceNetworkMode(t *testing.T) {
+	dir := t.TempDir()
+	wdir := filepath.Join(dir, "arrstack_ssd")
+	if err := os.MkdirAll(wdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(wdir, "docker-compose.yml")
+	composeYAML := `services:
+  gluetun:
+    image: qmcgaw/gluetun
+    container_name: gluetun
+  sonarr:
+    image: lscr.io/linuxserver/sonarr
+    container_name: sonarr
+    network_mode: service:gluetun
+  radarr:
+    image: lscr.io/linuxserver/radarr
+    container_name: radarr
+    network_mode: service:gluetun
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin
+    container_name: jellyfin
+`
+	if err := os.WriteFile(cfgFile, []byte(composeYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/containers/json":
+			_, _ = w.Write([]byte(`[
+				{"Id":"g1","Names":["/gluetun"],"Image":"qmcgaw/gluetun","State":"running","Status":"Up 1h","Labels":{"com.docker.compose.project":"arrstack_ssd","com.docker.compose.service":"gluetun","com.docker.compose.project.working_dir":"` + wdir + `","com.docker.compose.project.config_files":"` + cfgFile + `"},"Ports":[]},
+				{"Id":"s1","Names":["/sonarr"],"Image":"sonarr","State":"running","Status":"Up 1h","Labels":{"com.docker.compose.project":"arrstack_ssd","com.docker.compose.service":"sonarr","com.docker.compose.project.working_dir":"` + wdir + `","com.docker.compose.project.config_files":"` + cfgFile + `"},"Ports":[]},
+				{"Id":"r1","Names":["/radarr"],"Image":"radarr","State":"running","Status":"Up 1h","Labels":{"com.docker.compose.project":"arrstack_ssd","com.docker.compose.service":"radarr","com.docker.compose.project.working_dir":"` + wdir + `","com.docker.compose.project.config_files":"` + cfgFile + `"},"Ports":[]},
+				{"Id":"j1","Names":["/jellyfin"],"Image":"jellyfin","State":"running","Status":"Up 1h","Labels":{"com.docker.compose.project":"arrstack_ssd","com.docker.compose.service":"jellyfin","com.docker.compose.project.working_dir":"` + wdir + `","com.docker.compose.project.config_files":"` + cfgFile + `"},"Ports":[]}
+			]`))
+		case "/containers/gluetun/json":
+			_, _ = w.Write([]byte(`{"Id":"g1","Name":"/gluetun","State":{"Running":true,"Health":{"Status":"healthy"}},"HostConfig":{"NetworkMode":"arrstack_ssd_default"}}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	origRT := srv.Client().Transport
+	dc := &DockerClient{
+		http: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = "http"
+				cloned.URL.Host = strings.TrimPrefix(srv.URL, "http://")
+				return origRT.RoundTrip(cloned)
+			}),
+		},
+		waitPollInterval: 5 * time.Millisecond,
+	}
+	sm := NewStackManager(dc, filepath.Join(dir, "backups"), filepath.Join(dir, "portainer"), nil)
+
+	var mu sync.Mutex
+	var calls [][]string
+	sm.composeRunner = func(ctx context.Context, workDir string, args []string, onLine func(string)) (string, error) {
+		mu.Lock()
+		calls = append(calls, append([]string{}, args...))
+		mu.Unlock()
+		return "ok", nil
+	}
+
+	job, err := sm.StartAction(context.Background(), "arrstack_ssd", "restart")
+	if err != nil {
+		t.Fatalf("StartAction ordered restart: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		j, ok := sm.GetJob(job.ID)
+		if ok && j.Status != "running" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 ordered compose restart calls, got %d (%+v)", len(calls), calls)
+	}
+	wantStep1 := []string{"--project-name", "arrstack_ssd", "--project-directory", wdir, "-f", cfgFile, "restart", "-t", "20", "gluetun"}
+	wantStep2 := []string{"--project-name", "arrstack_ssd", "--project-directory", wdir, "-f", cfgFile, "restart", "-t", "20", "jellyfin", "radarr", "sonarr"}
+	if !reflect.DeepEqual(calls[0], wantStep1) {
+		t.Fatalf("step 1 mismatch:\ngot:  %v\nwant: %v", calls[0], wantStep1)
+	}
+	if !reflect.DeepEqual(calls[1], wantStep2) {
+		t.Fatalf("step 2 mismatch:\ngot:  %v\nwant: %v", calls[1], wantStep2)
+	}
+}

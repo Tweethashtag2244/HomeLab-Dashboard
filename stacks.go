@@ -572,6 +572,7 @@ func (m *StackManager) StartAction(ctx context.Context, stackName, action string
 
 	// Build exact docker compose steps without shell interpolation
 	var steps [][]string
+	var waitParents []string
 	switch action {
 	case "start":
 		steps = [][]string{m.buildComposeArgs(st, st.AllConfigFiles, "up", "-d", "--no-recreate")}
@@ -579,7 +580,40 @@ func (m *StackManager) StartAction(ctx context.Context, stackName, action string
 		steps = [][]string{m.buildComposeArgs(st, st.AllConfigFiles, "stop", "-t", "20")}
 	case "restart":
 		if st.RunningCount > 0 {
-			steps = [][]string{m.buildComposeArgs(st, st.AllConfigFiles, "restart", "-t", "20")}
+			parents, _ := parseServiceNetworkParents(st.AllConfigFiles)
+			if len(parents) > 0 {
+				parentSet := make(map[string]bool, len(parents))
+				for _, p := range parents {
+					parentSet[p] = true
+				}
+				otherSet := make(map[string]bool)
+				var others []string
+				for _, c := range st.Containers {
+					svc := strings.TrimSpace(c.Service)
+					if svc == "" {
+						continue
+					}
+					if parentSet[svc] {
+						waitParents = append(waitParents, c.Name)
+						continue
+					}
+					if !otherSet[svc] {
+						otherSet[svc] = true
+						others = append(others, svc)
+					}
+				}
+				sort.Strings(others)
+				if len(others) > 0 {
+					steps = [][]string{
+						m.buildComposeArgs(st, st.AllConfigFiles, append([]string{"restart", "-t", "20"}, parents...)...),
+						m.buildComposeArgs(st, st.AllConfigFiles, append([]string{"restart", "-t", "20"}, others...)...),
+					}
+				}
+			}
+			if len(steps) == 0 {
+				waitParents = nil
+				steps = [][]string{m.buildComposeArgs(st, st.AllConfigFiles, "restart", "-t", "20")}
+			}
 		} else {
 			steps = [][]string{m.buildComposeArgs(st, st.AllConfigFiles, "up", "-d", "--no-recreate")}
 		}
@@ -623,7 +657,7 @@ func (m *StackManager) StartAction(ctx context.Context, stackName, action string
 		timeout = 10 * time.Minute
 	}
 
-	go m.runJob(jobID, key, st, steps, timeout, now)
+	go m.runJob(jobID, key, st, steps, waitParents, timeout, now)
 	return snapshot, nil
 }
 
@@ -637,7 +671,7 @@ func (m *StackManager) GetJob(jobID string) (StackJob, bool) {
 	return *j, true
 }
 
-func (m *StackManager) runJob(jobID, stackKey string, st StackInfo, steps [][]string, timeout time.Duration, started time.Time) {
+func (m *StackManager) runJob(jobID, stackKey string, st StackInfo, steps [][]string, waitParents []string, timeout time.Duration, started time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -654,7 +688,17 @@ func (m *StackManager) runJob(jobID, stackKey string, st StackInfo, steps [][]st
 	var runErr error
 	for idx, args := range steps {
 		if idx > 0 {
-			appendLine("→ Step 2: docker compose up -d")
+			if len(waitParents) > 0 && m.docker != nil {
+				appendLine("→ Waiting for parent container(s) to be ready: " + strings.Join(waitParents, ", "))
+				for _, cname := range waitParents {
+					if wErr := m.docker.WaitContainerReady(ctx, cname, 30*time.Second); wErr != nil {
+						appendLine("WARN: " + wErr.Error())
+					}
+				}
+				appendLine("→ Step 2: restarting dependent/remaining services")
+			} else {
+				appendLine("→ Step 2: docker compose up -d")
+			}
 		}
 		_, err := m.composeRunner(ctx, st.WorkingDir, args, appendLine)
 		if err != nil {
@@ -685,6 +729,40 @@ func (m *StackManager) runJob(jobID, stackKey string, st StackInfo, steps [][]st
 	if m.onActionComplete != nil {
 		m.onActionComplete(st.Name, st.Containers)
 	}
+}
+
+func parseServiceNetworkParents(composeFiles []string) (parents []string, dependents map[string]bool) {
+	dependents = make(map[string]bool)
+	parentSeen := make(map[string]bool)
+	for _, f := range composeFiles {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var parsed struct {
+			Services map[string]struct {
+				NetworkMode string `yaml:"network_mode"`
+			} `yaml:"services"`
+		}
+		if err := yaml.Unmarshal(raw, &parsed); err != nil {
+			continue
+		}
+		for svcName, svc := range parsed.Services {
+			nm := strings.TrimSpace(svc.NetworkMode)
+			if len(nm) >= 8 && strings.EqualFold(nm[:8], "service:") {
+				parent := strings.TrimSpace(nm[8:])
+				if parent != "" {
+					dependents[svcName] = true
+					if !parentSeen[parent] {
+						parentSeen[parent] = true
+						parents = append(parents, parent)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(parents)
+	return parents, dependents
 }
 
 func (m *StackManager) buildComposeArgs(st StackInfo, files []string, subArgs ...string) []string {

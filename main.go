@@ -151,8 +151,7 @@ func main() {
 		req.Header.Set("X-Forwarded-Host", origHost)
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		log.Printf("reverse proxy error (%s %s host=%s): %v", r.Method, r.URL.Path, r.Host, err)
-		http.Error(w, "Admin Homepage backend (127.0.0.1:3007) temporarily unavailable", http.StatusBadGateway)
+		handleReverseProxyError(w, r, err, log.Printf)
 	}
 
 	dockerCache := newDockerProxyCache(target, proxyTransport)
@@ -702,7 +701,8 @@ func main() {
 			return
 		}
 		name, action := parts[0], parts[1]
-		if err := dockerClient.ContainerAction(r.Context(), name, action); err != nil {
+		deps, err := dockerClient.ContainerActionWithDependents(r.Context(), name, action)
+		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
@@ -710,7 +710,11 @@ func main() {
 		if name == "gluetun" {
 			telemetry.InvalidateVPN()
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "message": fmt.Sprintf("Container %s: %s complete", name, action)})
+		msg := fmt.Sprintf("Container %s: %s complete", name, action)
+		if len(deps) > 0 {
+			msg = fmt.Sprintf("Container %s: %s complete (+ restarted %d dependent: %s)", name, action, len(deps), strings.Join(deps, ", "))
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "message": msg, "restarted_dependents": deps})
 	}, true))
 
 	// Docker Compose Stacks discovery, whole-stack actions & Compose YAML config editor
@@ -1231,14 +1235,46 @@ func (c *dockerProxyCache) Invalidate() {
 	c.mu.Unlock()
 }
 
+const dockerCacheStaleMaxAge = 60 * time.Second
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func handleReverseProxyError(w http.ResponseWriter, r *http.Request, err error, logf func(string, ...any)) {
+	if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+		// Normal client-side abort (browser tab closed/navigated/swr cancelled); avoid noisy 502 logs.
+		return
+	}
+	if isTimeoutErr(err) {
+		if logf != nil {
+			logf("reverse proxy timeout (%s %s host=%s): %v", r.Method, r.URL.Path, r.Host, err)
+		}
+		http.Error(w, "Admin Homepage upstream timed out waiting for a backend service", http.StatusGatewayTimeout)
+		return
+	}
+	if logf != nil {
+		logf("reverse proxy error (%s %s host=%s): %v", r.Method, r.URL.Path, r.Host, err)
+	}
+	http.Error(w, "Admin Homepage backend (127.0.0.1:3007) temporarily unavailable", http.StatusBadGateway)
+}
+
 func (c *dockerProxyCache) Serve(w http.ResponseWriter, r *http.Request, ttl time.Duration) {
 	key := r.URL.RequestURI()
 	for {
 		c.mu.Lock()
-		if ent, ok := c.entries[key]; ok && time.Now().Before(ent.expiresAt) {
+		staleEnt, hasStale := c.entries[key]
+		if hasStale && time.Now().Before(staleEnt.expiresAt) {
 			c.mu.Unlock()
 			w.Header().Set("X-CasaVault-Cache", "HIT")
-			writeCompressedResponse(w, r, ent.status, ent.contentType, ent.raw, ent.gz)
+			writeCompressedResponse(w, r, staleEnt.status, staleEnt.contentType, staleEnt.raw, staleEnt.gz)
 			return
 		}
 		if waitCh, busy := c.inFlight[key]; busy {
@@ -1265,6 +1301,18 @@ func (c *dockerProxyCache) Serve(w http.ResponseWriter, r *http.Request, ttl tim
 		c.mu.Unlock()
 
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+				return
+			}
+			if hasStale && time.Since(staleEnt.expiresAt) <= dockerCacheStaleMaxAge {
+				w.Header().Set("X-CasaVault-Cache", "STALE")
+				writeCompressedResponse(w, r, staleEnt.status, staleEnt.contentType, staleEnt.raw, staleEnt.gz)
+				return
+			}
+			if isTimeoutErr(err) {
+				http.Error(w, "Admin Homepage upstream timed out", http.StatusGatewayTimeout)
+				return
+			}
 			http.Error(w, "Admin Homepage backend temporarily unavailable", http.StatusBadGateway)
 			return
 		}
