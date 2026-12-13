@@ -6,6 +6,8 @@
 
   var HOST = window.location.hostname;
   var IS_LOCAL = /^(192\.168\.|10\.|100\.|127\.|localhost$)/i.test(HOST);
+  var PUBLIC_LOCAL_URL = 'http://192.168.1.100:3005';
+  var PUBLIC_REMOTE_PRIMARY = 'https://home.homelab.example.com';
   var ADMIN_REMOTE_PRIMARY = 'https://admin.homelab.example.com';
   var ADMIN_REMOTE_FALLBACK = 'https://dashboard.homelab.example.com';
   var CTRL_BASE = IS_LOCAL ? ('http://' + HOST + ':3006') : ADMIN_REMOTE_PRIMARY;
@@ -623,11 +625,15 @@
     if (document.getElementById('cv-pub-shell')) return;
     var container = document.querySelector('#inner_wrapper > .container') || document.querySelector('#inner_wrapper') || document.body;
     var adminHref = IS_LOCAL ? ('http://' + HOST + ':3006') : ADMIN_REMOTE_PRIMARY;
+    var pubRouteHref = IS_LOCAL ? PUBLIC_REMOTE_PRIMARY : PUBLIC_LOCAL_URL;
+    var pubRouteTitle = IS_LOCAL
+      ? ('Switch to Remote HTTPS (' + PUBLIC_REMOTE_PRIMARY + ')')
+      : ('Switch to Direct LAN (' + PUBLIC_LOCAL_URL + ')');
     var shell = document.createElement('div');
     shell.id = 'cv-pub-shell';
     shell.innerHTML =
       '<div class="cv-topbar cv-glass">' +
-        '<div class="cv-brand-group"><span class="cv-brand">CASAVAULT</span><span class="cv-route-pill">' + (IS_LOCAL ? 'LAN DIRECT' : 'HTTPS') + '</span></div>' +
+        '<div class="cv-brand-group"><span class="cv-brand">CASAVAULT</span><a class="cv-route-pill cv-route-switch" id="cv-pub-route-switch" href="' + pubRouteHref + '" title="' + pubRouteTitle + '">' + (IS_LOCAL ? 'LAN DIRECT' : 'HTTPS') + '</a></div>' +
         '<form class="cv-search-form" id="cv-pub-search"><input id="cv-pub-q" type="search" placeholder="Search Google…" autocomplete="off" /></form>' +
         '<div class="cv-clock-weather">' +
           '<div class="cv-clock"><span class="cv-time" id="cv-pub-time">--:--:--</span><span class="cv-date" id="cv-pub-date">---</span></div>' +
